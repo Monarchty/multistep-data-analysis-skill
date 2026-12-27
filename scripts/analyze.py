@@ -77,6 +77,7 @@ try:
     import matplotlib.pyplot as plt
 except Exception as _e:  # pragma: no cover
     plt = None
+    matplotlib = None
     _MPL_ERR = repr(_e)
 else:
     _MPL_ERR = None
@@ -87,6 +88,141 @@ except Exception:
     SKLEARN_AVAILABLE = False
 else:
     SKLEARN_AVAILABLE = True
+
+_HAVE_SCIPY = _sp_stats is not None
+_HAVE_MPL = plt is not None
+
+import math as _math
+
+
+def _p_two_sided_normal(z: float) -> float:
+    """Two-sided p-value from a z statistic via the complementary error function."""
+    return float(_math.erfc(abs(float(z)) / _math.sqrt(2.0)))
+
+
+def _welch_t_manual(a, b) -> float | None:
+    """Welch t statistic without scipy."""
+    a = np.asarray(a, float); b = np.asarray(b, float)
+    na, nb = len(a), len(b)
+    if na < 2 or nb < 2:
+        return None
+    va, vb = float(a.var(ddof=1)), float(b.var(ddof=1))
+    if va + vb == 0:
+        return None
+    return float((a.mean() - b.mean()) / _math.sqrt(va / na + vb / nb))
+
+
+def _avg_ranks(pooled: np.ndarray) -> tuple[np.ndarray, float]:
+    """Average ranks with ties; returns (ranks, tie_correction_sum(t^3-t))."""
+    n = len(pooled)
+    order = pooled.argsort(kind="stable")
+    ranks = np.empty(n, float)
+    ranks[order] = np.arange(1, n + 1)
+    vals = pooled[order]
+    tie_sum = 0.0
+    i = 0
+    while i < n:
+        j = i
+        while j + 1 < n and vals[j + 1] == vals[i]:
+            j += 1
+        if j > i:
+            avg = (i + j + 2) / 2.0
+            ranks[order[i:j + 1]] = avg
+            t = j - i + 1
+            tie_sum += t ** 3 - t
+        i = j + 1
+    return ranks, tie_sum
+
+
+def _mannwhitney_manual(a, b) -> tuple[float, float]:
+    """Mann-Whitney U with tie-corrected normal approximation (two-sided)."""
+    a = np.asarray(a, float); b = np.asarray(b, float)
+    na, nb = len(a), len(b)
+    if na == 0 or nb == 0:
+        return float("nan"), 1.0
+    pooled = np.concatenate([a, b])
+    ranks, tie_sum = _avg_ranks(pooled)
+    n = na + nb
+    U1 = float(ranks[:na].sum() - na * (na + 1) / 2.0)
+    mu = na * nb / 2.0
+    sigma2 = na * nb / 12.0 * ((n + 1) - tie_sum / (n * (n - 1)))
+    if sigma2 <= 0:
+        return U1, 1.0
+    return U1, _p_two_sided_normal((U1 - mu) / _math.sqrt(sigma2))
+
+
+def _anova_f_manual(samples) -> float | None:
+    """One-way ANOVA F statistic."""
+    samples = [np.asarray(s, float) for s in samples]
+    allv = np.concatenate(samples)
+    if len(allv) == 0:
+        return None
+    grand = float(allv.mean())
+    k = len(samples)
+    n = len(allv)
+    ss_b = sum(len(s) * (float(s.mean()) - grand) ** 2 for s in samples)
+    ss_w = sum(float(((s - s.mean()) ** 2).sum()) for s in samples)
+    if ss_w == 0 or k < 2 or n == k:
+        return None
+    return float((ss_b / (k - 1)) / (ss_w / (n - k)))
+
+
+def _kruskal_h_manual(samples) -> float | None:
+    """Kruskal-Wallis H statistic with tie correction."""
+    samples = [np.asarray(s, float) for s in samples]
+    pooled = np.concatenate(samples)
+    n = len(pooled)
+    if n == 0:
+        return None
+    ranks, tie_sum = _avg_ranks(pooled)
+    offs = 0
+    acc = 0.0
+    for s in samples:
+        r = ranks[offs: offs + len(s)]
+        acc += float(r.sum()) ** 2 / len(s)
+        offs += len(s)
+    h = 12.0 / (n * (n + 1)) * acc - 3.0 * (n + 1)
+    denom = 1.0 - tie_sum / (n ** 3 - n)
+    if denom > 0:
+        h = h / denom
+    return float(h)
+
+
+def _permutation_p(stat_fn, samples, n_perm: int = 2000, seed: int = 0) -> float | None:
+    """Deterministic permutation p-value (fixed seed 0) for a group statistic.
+
+    Used only when scipy is unavailable, so the pipeline still yields an
+    assumption-light, exactly reproducible p-value.
+    """
+    pooled = np.concatenate([np.asarray(s, float) for s in samples])
+    sizes = [len(s) for s in samples]
+    obs = stat_fn(samples)
+    if obs is None:
+        return None
+    rng = np.random.RandomState(seed)
+    count = total = 0
+    for _ in range(n_perm):
+        perm = rng.permutation(len(pooled))
+        idx = 0
+        parts = []
+        for sz in sizes:
+            parts.append(pooled[perm[idx: idx + sz]])
+            idx += sz
+        st = stat_fn(parts)
+        if st is None:
+            continue
+        total += 1
+        if abs(st) >= abs(obs) - 1e-12:
+            count += 1
+    return (count + 1) / (total + 1) if total else None
+
+
+def _fisher_z_p(r: float | None, n: int) -> float | None:
+    """Two-sided p for a Pearson/Spearman correlation via Fisher z (normal approx)."""
+    if r is None or not np.isfinite(r) or n < 4 or abs(r) >= 1:
+        return None
+    z = 0.5 * _math.log((1 + r) / (1 - r))
+    return _p_two_sided_normal(z * _math.sqrt(n - 3))
 
 # ---------------------------------------------------------------------------
 # Provenance log
@@ -412,10 +548,39 @@ def classify_columns(df: pd.DataFrame) -> tuple[list[str], list[str], list[str]]
     return numeric, categorical, discrete
 
 
-def is_id_column(s: pd.Series) -> bool:
+_ID_NAME_RE = re.compile(
+    r"(^|[_\W])(id|ids|uuid|guid|index|idx|row_?num|row_?id|serial|seq|key|样本编号|编号|序号)($|[_\W])",
+    re.IGNORECASE)
+
+
+def is_id_column(s: pd.Series, name: str | None = None) -> bool:
+    """Heuristic ID-column detector.
+
+    Near-unique cardinality alone is NOT sufficient: continuous float columns
+    (measurements recorded at full precision) are legitimately almost all
+    unique and must stay numeric. An ID column is one that is near-unique AND
+    (string-like codes, a sequential integer 1..n, or an id-like name).
+    """
     if s.isna().all():
         return False
-    return s.nunique(dropna=True) >= max(2, int(len(s) * 0.98))
+    n = len(s)
+    nun = int(s.nunique(dropna=True))
+    if nun < max(2, int(n * 0.98)):
+        return False
+    if name and _ID_NAME_RE.search(str(name)):
+        return True
+    if pd.api.types.is_integer_dtype(s):
+        # sequential row index 0..n-1 or 1..n
+        vals = s.dropna().astype(float).to_numpy()
+        if len(vals) >= 3:
+            mn, mx = float(vals.min()), float(vals.max())
+            if mn <= 1.0 and mx >= len(vals) - 1 and (mx - mn + 1) <= len(vals) + 1:
+                return True
+        return False
+    if pd.api.types.is_float_dtype(s):
+        return False
+    # object / string / categorical codes that are near-unique act as keys
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -549,42 +714,67 @@ def clean_table(df: pd.DataFrame, name: str, cleaning_rules: dict | None = None)
 # Statistics
 # ---------------------------------------------------------------------------
 def _pearson(a, b):
-    if _sp_stats is None or len(a) < 3:
+    if len(a) < 3 or len(b) < 3:
         return None, None
+    if _sp_stats is not None:
+        try:
+            r = _sp_stats.pearsonr(a, b)
+            if hasattr(r, "statistic"):
+                return float(r.statistic), float(r.pvalue)
+            return float(r[0]), float(r[1])
+        except Exception:
+            pass
     try:
-        r = _sp_stats.pearsonr(a, b)
-        if hasattr(r, "statistic"):
-            return float(r.statistic), float(r.pvalue)
-        return float(r[0]), float(r[1])
+        va, vb = np.asarray(a, float), np.asarray(b, float)
+        if va.std() == 0 or vb.std() == 0:
+            return None, None
+        r = float(np.corrcoef(va, vb)[0, 1])
+        return r, _fisher_z_p(r, min(len(va), len(vb)))
     except Exception:
         return None, None
 
 
 def _spearman(a, b):
-    if _sp_stats is None or len(a) < 3:
+    if len(a) < 3 or len(b) < 3:
         return None, None
+    if _sp_stats is not None:
+        try:
+            r = _sp_stats.spearmanr(a, b)
+            if hasattr(r, "statistic"):
+                return float(r.statistic), float(r.pvalue)
+            return float(r[0]), float(r[1])
+        except Exception:
+            pass
     try:
-        r = _sp_stats.spearmanr(a, b)
-        if hasattr(r, "statistic"):
-            return float(r.statistic), float(r.pvalue)
-        return float(r[0]), float(r[1])
+        va, vb = np.asarray(a, float), np.asarray(b, float)
+        if va.std() == 0 or vb.std() == 0:
+            return None, None
+        ra = pd.Series(va).rank().to_numpy()
+        rb = pd.Series(vb).rank().to_numpy()
+        if ra.std() == 0 or rb.std() == 0:
+            return None, None
+        r = float(np.corrcoef(ra, rb)[0, 1])
+        return r, _fisher_z_p(r, min(len(va), len(vb)))
     except Exception:
         return None, None
 
 
 def _mean_ci95(s: pd.Series) -> tuple[float | None, float | None]:
-    """95% confidence interval for the mean (t-based)."""
+    """95% confidence interval for the mean (t-based; normal approx if no scipy)."""
     x = s.dropna().astype(float).to_numpy()
     n = len(x)
     if n < 2:
         return (float(x[0]), float(x[0])) if n == 1 else (None, None)
     m = float(x.mean())
     se = float(x.std(ddof=1)) / np.sqrt(n)
-    try:
-        t = float(_sp_stats.t.ppf(0.975, n - 1))
-        return m - t * se, m + t * se
-    except Exception:
-        return m, m
+    if _sp_stats is not None:
+        try:
+            t = float(_sp_stats.t.ppf(0.975, n - 1))
+            return m - t * se, m + t * se
+        except Exception:
+            pass
+    z = 1.959963984540054  # standard normal 97.5th percentile
+    return m - z * se, m + z * se
 
 
 def describe_numeric(df: pd.DataFrame, cols: list[str]) -> dict:
@@ -605,10 +795,30 @@ def describe_numeric(df: pd.DataFrame, cols: list[str]) -> dict:
             "max": _json_safe(s.max()) if n else None,
             "ci95_low": lo,
             "ci95_high": hi,
-            "skewness": float(_sp_stats.skew(s.dropna())) if n > 2 and _sp_stats is not None else None,
-            "kurtosis": float(_sp_stats.kurtosis(s.dropna())) if n > 3 and _sp_stats is not None else None,
+            "skewness": self_skew(s) if n > 2 else None,
+            "kurtosis": self_kurt(s) if n > 3 else None,
         }
     return out
+
+
+def self_skew(s: pd.Series) -> float | None:
+    """Skewness: scipy if present, else the pandas (bias-corrected) estimator."""
+    try:
+        if _sp_stats is not None:
+            return float(_sp_stats.skew(s.dropna()))
+        return float(s.dropna().skew())
+    except Exception:
+        return None
+
+
+def self_kurt(s: pd.Series) -> float | None:
+    """Excess kurtosis: scipy if present, else the pandas estimator."""
+    try:
+        if _sp_stats is not None:
+            return float(_sp_stats.kurtosis(s.dropna()))
+        return float(s.dropna().kurt())
+    except Exception:
+        return None
 
 
 def describe_categorical(df: pd.DataFrame, cols: list[str]) -> dict:
@@ -626,6 +836,8 @@ def describe_categorical(df: pd.DataFrame, cols: list[str]) -> dict:
 
 def _normality_test(s: pd.Series) -> dict:
     x = s.dropna().astype(float).to_numpy()
+    if _sp_stats is None:
+        return {"n": int(len(x)), "test": None, "note": "scipy unavailable; normality not tested"}
     if len(x) < 3:
         return {"n": int(len(x)), "test": None, "note": "shapiro skipped (n<3)"}
     if len(x) > 5000:
@@ -652,7 +864,7 @@ def _posthoc(method: str, groups: list, samples: list) -> list[dict]:
     if k < 3:
         return out
     pairs = [(i, j) for i in range(k) for j in range(i + 1, k)]
-    if method == "one_way_anova":
+    if method == "one_way_anova" and _sp_stats is not None:
         try:
             res = _sp_stats.tukey_hsd(*samples)
             pvals = res.pvalue
@@ -673,15 +885,29 @@ def _posthoc(method: str, groups: list, samples: list) -> list[dict]:
         pair = f"{_json_safe(groups[i])}~{_json_safe(groups[j])}"
         try:
             if method == "one_way_anova":
-                t, p = _sp_stats.ttest_ind(a, b, equal_var=False)
-                pc = min(1.0, float(p) * m)
-                out.append({"pair": pair, "method": "welch_t_bonferroni", "p_raw": float(p),
-                            "p_corrected": pc, "significant(alpha=0.05)": bool(pc < 0.05)})
+                if _sp_stats is not None:
+                    t, p = _sp_stats.ttest_ind(a, b, equal_var=False)
+                    pc = min(1.0, float(p) * m)
+                    out.append({"pair": pair, "method": "welch_t_bonferroni", "p_raw": float(p),
+                                "p_corrected": pc, "significant(alpha=0.05)": bool(pc < 0.05)})
+                else:
+                    t = _welch_t_manual(a, b)
+                    p = _p_two_sided_normal(t) if t is not None else None
+                    pc = min(1.0, float(p) * m) if p is not None else None
+                    out.append({"pair": pair, "method": "welch_t_bonferroni(normal_approx)", "p_raw": p,
+                                "p_corrected": pc,
+                                "significant(alpha=0.05)": bool(pc is not None and pc < 0.05)})
             else:
-                u, p = _sp_stats.mannwhitneyu(a, b, alternative="two-sided")
-                pc = min(1.0, float(p) * m)
-                out.append({"pair": pair, "method": "mann_whitney_u_bonferroni", "p_raw": float(p),
-                            "p_corrected": pc, "significant(alpha=0.05)": bool(pc < 0.05)})
+                if _sp_stats is not None:
+                    u, p = _sp_stats.mannwhitneyu(a, b, alternative="two-sided")
+                    pc = min(1.0, float(p) * m)
+                    out.append({"pair": pair, "method": "mann_whitney_u_bonferroni", "p_raw": float(p),
+                                "p_corrected": pc, "significant(alpha=0.05)": bool(pc < 0.05)})
+                else:
+                    u, p = _mannwhitney_manual(a, b)
+                    pc = min(1.0, float(p) * m)
+                    out.append({"pair": pair, "method": "mann_whitney_u_bonferroni(normal_approx)", "p_raw": float(p),
+                                "p_corrected": pc, "significant(alpha=0.05)": bool(pc < 0.05)})
         except Exception:
             out.append({"pair": pair, "method": None, "note": "post-hoc test failed"})
     return out
@@ -705,6 +931,10 @@ def group_analysis(df: pd.DataFrame, group_col: str, num_cols: list[str]) -> lis
             }
             normality[_json_safe(g)] = _normality_test(s)
         all_normal = all((v.get("normal(alpha=0.05)") is not False) for v in normality.values())
+        if _sp_stats is None:
+            # Normality cannot be verified without scipy; take the conservative
+            # non-parametric path instead of assuming normality.
+            all_normal = False
         homoscedastic = None
         try:
             samples = [df.loc[df[group_col] == g, c].dropna().astype(float).to_numpy() for g in groups]
@@ -718,42 +948,74 @@ def group_analysis(df: pd.DataFrame, group_col: str, num_cols: list[str]) -> lis
         if len(groups) == 2:
             a = df.loc[df[group_col] == groups[0], c].dropna().astype(float).to_numpy()
             b = df.loc[df[group_col] == groups[1], c].dropna().astype(float).to_numpy()
-            if all_normal:
+            if all_normal and _sp_stats is not None:
                 try:
                     t, p = _sp_stats.ttest_ind(a, b, equal_var=False)
                     test_result.update({"method": "welch_t_test", "statistic": float(t), "p": float(p),
                                         "significant(alpha=0.05)": bool(p < 0.05)})
                 except Exception as e:
                     test_result.update({"method": None, "note": f"ttest failed: {e}"})
-            else:
+            elif not all_normal:
                 try:
-                    u, p = _sp_stats.mannwhitneyu(a, b, alternative="two-sided")
+                    if _sp_stats is not None:
+                        u, p = _sp_stats.mannwhitneyu(a, b, alternative="two-sided")
+                    else:
+                        u, p = _mannwhitney_manual(a, b)
                     test_result.update({"method": "mann_whitney_u", "statistic": float(u), "p": float(p),
                                         "significant(alpha=0.05)": bool(p < 0.05)})
                 except Exception as e:
                     test_result.update({"method": None, "note": f"mannwhitneyu failed: {e}"})
+            else:
+                # Normal data but scipy missing: manual Welch t, normal-approx p.
+                t = _welch_t_manual(a, b)
+                if t is not None:
+                    p = _p_two_sided_normal(t)
+                    test_result.update({"method": "welch_t_test(normal_approx_p)", "statistic": float(t),
+                                        "p": float(p), "significant(alpha=0.05)": bool(p < 0.05)})
+                else:
+                    test_result.update({"method": None, "note": "welch t failed (degenerate variance)"})
         else:
-            if all_normal and (homoscedastic is not False):
+            if all_normal and (homoscedastic is not False) and _sp_stats is not None:
                 try:
                     f, p = _sp_stats.f_oneway(*samples)
                     test_result.update({"method": "one_way_anova", "statistic": float(f), "p": float(p),
                                         "significant(alpha=0.05)": bool(p < 0.05)})
-                    try:
-                        grand = np.concatenate(samples)
-                        ss_between = sum(len(s) * (s.mean() - grand.mean()) ** 2 for s in samples)
-                        ss_total = sum((grand - grand.mean()) ** 2)
-                        test_result["eta_squared"] = float(ss_between / ss_total) if ss_total > 0 else None
-                    except Exception:
-                        pass
                 except Exception as e:
                     test_result.update({"method": None, "note": f"anova failed: {e}"})
-            else:
+            elif all_normal and (homoscedastic is not False):
+                # scipy missing: manual F with a deterministic permutation p-value.
+                f = _anova_f_manual(samples)
+                if f is not None:
+                    p = _permutation_p(_anova_f_manual, samples)
+                    test_result.update({"method": "one_way_anova(permutation_p,seed=0)", "statistic": float(f),
+                                        "p": None if p is None else float(p),
+                                        "significant(alpha=0.05)": bool(p is not None and p < 0.05)})
+                else:
+                    test_result.update({"method": None, "note": "anova failed (degenerate variance)"})
+            elif _sp_stats is not None:
                 try:
                     h, p = _sp_stats.kruskal(*samples)
                     test_result.update({"method": "kruskal_wallis", "statistic": float(h), "p": float(p),
                                         "significant(alpha=0.05)": bool(p < 0.05)})
                 except Exception as e:
                     test_result.update({"method": None, "note": f"kruskal failed: {e}"})
+            else:
+                h = _kruskal_h_manual(samples)
+                if h is not None:
+                    p = _permutation_p(_kruskal_h_manual, samples)
+                    test_result.update({"method": "kruskal_wallis(permutation_p,seed=0)", "statistic": float(h),
+                                        "p": None if p is None else float(p),
+                                        "significant(alpha=0.05)": bool(p is not None and p < 0.05)})
+                else:
+                    test_result.update({"method": None, "note": "kruskal failed (degenerate variance)"})
+        if _sp_stats is not None and test_result.get("method") == "one_way_anova":
+            try:
+                grand = np.concatenate(samples)
+                ss_between = sum(len(s) * (s.mean() - grand.mean()) ** 2 for s in samples)
+                ss_total = sum((grand - grand.mean()) ** 2)
+                test_result["eta_squared"] = float(ss_between / ss_total) if ss_total > 0 else None
+            except Exception:
+                pass
         if test_result.get("significant(alpha=0.05)") and len(groups) >= 3:
             samples_p = [df.loc[df[group_col] == g, c].dropna().astype(float).to_numpy() for g in groups]
             if all(len(s) >= 2 for s in samples_p):
@@ -798,6 +1060,7 @@ def linear_regression(df: pd.DataFrame, features: list[str], target: str, explic
         # Full OLS inference: standard errors, t statistics, p-values.
         names = ["intercept"] + list(features)
         se = tstat = pval = None
+        p_method = None
         try:
             dof = len(y) - len(features) - 1
             if dof > 0:
@@ -805,7 +1068,12 @@ def linear_regression(df: pd.DataFrame, features: list[str], target: str, explic
                 cov = mse * np.linalg.inv(A.T @ A)
                 se_arr = np.sqrt(np.diag(cov))
                 t_arr = coef / se_arr
-                p_arr = 2 * (1 - _sp_stats.t.cdf(np.abs(t_arr), dof))
+                if _sp_stats is not None:
+                    p_arr = 2 * (1 - _sp_stats.t.cdf(np.abs(t_arr), dof))
+                    p_method = "t_distribution"
+                else:
+                    p_arr = np.array([_p_two_sided_normal(t) for t in t_arr])
+                    p_method = "normal_approximation"
                 se = {nm: float(v) for nm, v in zip(names, se_arr)}
                 tstat = {nm: float(v) for nm, v in zip(names, t_arr)}
                 pval = {nm: float(v) for nm, v in zip(names, p_arr)}
@@ -818,6 +1086,7 @@ def linear_regression(df: pd.DataFrame, features: list[str], target: str, explic
             "standard_errors": se,
             "t_statistics": tstat,
             "p_values": pval,
+            "p_value_method": p_method,
             "r_squared": r2, "rmse": rmse, "mae": mae,
             "target_source": "explicit" if explicit else "auto (last numeric column)",
             "note": "ordinary least squares (lstsq); coefficients unstandardized; multicollinearity not corrected",
@@ -980,7 +1249,7 @@ def analyze_dataframe(df: pd.DataFrame, name: str, work_dir: str,
                       case_hints: dict, forced_group: str | None,
                       forced_target: str | None) -> tuple[dict, list[dict]]:
     numeric, categorical, discrete = classify_columns(df)
-    id_cols = [c for c in df.columns if is_id_column(df[c])]
+    id_cols = [c for c in df.columns if is_id_column(df[c], c)]
 
     num_stat = [c for c in numeric if c not in id_cols]
 
@@ -1226,10 +1495,14 @@ def fill_contract_values(names: list[str], result: dict) -> dict:
     rules: list[str] = []
     for cs in cleaning_list:
         rules.extend(cs.get("rules", []))
-    stats = {a.get("table", "?"): a.get("descriptive") for a in analysis_list if a.get("descriptive")}
-    group_tests = {a.get("table", "?"): a["group_analysis"] for a in analysis_list if a.get("group_analysis")}
-    regressions = {a.get("table", "?"): a["regression"] for a in analysis_list if a.get("regression")}
-    correlations = {a.get("table", "?"): a["correlation"] for a in analysis_list if a.get("correlation")}
+    stats = {a.get("table", "?"): a.get("descriptive_numeric")
+             for a in analysis_list if a.get("descriptive_numeric")}
+    group_tests = {a.get("table", "?"): a["group_tests"]
+                   for a in analysis_list if a.get("group_tests")}
+    regressions = {a.get("table", "?"): a["regression"]
+                   for a in analysis_list if a.get("regression")}
+    correlations = {a.get("table", "?"): a["correlations"]
+                    for a in analysis_list if a.get("correlations")}
     missing = {cs.get("table", "?"): cs.get("missing") for cs in cleaning_list if cs.get("missing") is not None}
     duplicates = {cs.get("table", "?"): {"exact_removed": cs.get("duplicates_removed"),
                                           "key_removed": cs.get("key_duplicates_removed")}
@@ -1306,18 +1579,20 @@ def main() -> int:
         missing_sw.append("numpy")
     if pd is None:
         missing_sw.append("pandas")
-    if _sp_stats is None:
-        missing_sw.append("scipy")
-    if plt is None:
-        missing_sw.append("matplotlib")
     if missing_sw:
         status = "failed"
-        note = f"missing software: {', '.join(missing_sw)}"
+        note = f"missing core software: {', '.join(missing_sw)}"
         anomaly("error", "environment", note)
         result = assemble_result(case_id, {"error": note}, [], [], [], "", status, note)
         safe_json_dump(result, os.path.join(output_dir, "result.json"))
         print(json.dumps({"status": status, "note": note}, ensure_ascii=False))
         return 2
+    if _sp_stats is None:
+        uncertain("environment",
+                  "scipy unavailable: tests fall back to normal-approximation or "
+                  "seed-0 permutation p-values; normality/Levene checks skipped")
+    if plt is None:
+        uncertain("environment", "matplotlib unavailable: figures skipped, statistics unaffected")
 
     skip_paths = {os.path.abspath(p) for p in (args.case, args.task) if os.path.isfile(p)}
     tables, dbs = discover_inputs(input_dir, case, skip_paths)
@@ -1341,11 +1616,11 @@ def main() -> int:
                                  "rows": int(len(df)), "columns": list(df.columns),
                                  "dtypes": {c: str(t) for c, t in df.dtypes.items()}})
         cleaned, clean_summary, _ = clean_table(df, name, loaded_rules)
-        cleaned_path = os.path.join(work_dir, f"cleaned_{_safe_fname(name)}.csv")
+        cleaned_path = os.path.join(output_dir, f"cleaned_{_safe_fname(name)}.csv")
         cleaned.to_csv(cleaned_path, index=False)
         clean_summary["cleaned_path"] = cleaned_path
         step("clean", table=name, rows_in=clean_summary["rows_in"], rows_out=clean_summary["rows_out"])
-        analysis, figures = analyze_dataframe(cleaned, name, work_dir, hints, args.group, args.target)
+        analysis, figures = analyze_dataframe(cleaned, name, output_dir, hints, args.group, args.target)
         all_cleaning.append(clean_summary)
         all_analysis.append(analysis)
         all_figures.extend(figures)
@@ -1360,10 +1635,10 @@ def main() -> int:
                                      "schema": td["schema"], "rows": int(len(df)),
                                      "columns": list(df.columns)})
             cleaned, clean_summary, _ = clean_table(df, tname, loaded_rules)
-            cpath = os.path.join(work_dir, f"cleaned_{_safe_fname(tname)}.csv")
+            cpath = os.path.join(output_dir, f"cleaned_{_safe_fname(tname)}.csv")
             cleaned.to_csv(cpath, index=False)
             clean_summary["cleaned_path"] = cpath
-            analysis, figures = analyze_dataframe(cleaned, tname, work_dir, hints, args.group, args.target)
+            analysis, figures = analyze_dataframe(cleaned, tname, output_dir, hints, args.group, args.target)
             all_cleaning.append(clean_summary)
             all_analysis.append(analysis)
             all_figures.extend(figures)

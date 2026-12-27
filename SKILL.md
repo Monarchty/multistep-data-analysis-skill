@@ -60,10 +60,12 @@ case-specific requirements the script did not cover. Your added value is the
 
 ## 2. Run the deterministic pipeline
 
-Run the script (from the skill root, where `scripts/` is a sibling):
+Locate the script **relative to this SKILL.md file** (the skill is installed at
+the skill root; on this platform typically `/skills/weekly-skill/`). Run it with
+an absolute path from any working directory:
 
 ```bash
-python scripts/analyze.py \
+python3 /skills/weekly-skill/scripts/analyze.py \
   --case /input/case.json \
   --task /input/task.md \
   --input /input \
@@ -71,10 +73,11 @@ python scripts/analyze.py \
   --output /app/output
 ```
 
-Optional overrides when the case is explicit about them:
+If `python3` is not found, try `python`. Optional overrides when the case is
+explicit about them:
 
 ```bash
-python scripts/analyze.py --case /input/case.json --input /input \
+python3 /skills/weekly-skill/scripts/analyze.py --case /input/case.json --input /input \
   --work /app/work --output /app/output \
   --group CLASS_COLUMN --target TARGET_COLUMN
 ```
@@ -95,10 +98,16 @@ The script:
   assumption-checked group comparisons with post-hoc tests, a correlation
   matrix, and (when a numeric target exists) a full OLS regression with standard
   errors, t statistics and p-values;
-- auto-extracts the case's `output_contract` field names and puts them into
-  `result.json` as explicit placeholders for you to fill;
-- writes figures, `cleaned_*.csv`, `/app/output/report.md`, and
-  `/app/output/result.json`.
+- auto-extracts the case's `output_contract` field names and fills every name it
+  can match to a computed artifact (paths, statistics, rules), leaving the rest
+  as explicit `null` placeholders for you;
+- writes figures, `cleaned_*.csv`, and `report.md` into `/app/output`, and
+  `result.json` to `/app/output/result.json`.
+
+The script **degrades gracefully when scipy or matplotlib is missing**: figures
+are skipped and p-values fall back to labelled normal approximations or
+seed-0 permutation tests, with a note in `uncertainty`. Only missing
+`numpy`/`pandas` is a hard failure.
 
 The script **flags but does not drop outliers** by default (IQR 1.5×, plus
 physical-bound violations when a dictionary gives `bounds`), **drops exact
@@ -175,6 +184,11 @@ explaining exactly what is missing and why.
 - If software is missing or a stage fails, write a partial `result.json`
   describing the limit, and keep working to improve it incrementally. Never
   fabricate software state, dataset content, or benchmark scores.
+- If `analyze.py` itself cannot run (import error, interpreter missing), do not
+  give up: compute the requested statistics directly with whatever Python is
+  available (pandas/numpy one-liners), write `/app/output/result.json` by hand
+  with `case_id`, every `output_contract` field, `status: "partial"`, and the
+  method you used — an honest partial result beats no result.
 
 ## 6. Finish checklist (run before writing the final result.json)
 
