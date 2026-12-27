@@ -83,10 +83,14 @@ The script:
 
 - discovers tables and SQLite databases under `/input/`;
 - loads each with encoding/separator detection and records a SHA-256 of the raw file;
+- reads a data dictionary / rules spec if the case provides one (inline or as
+  `rules.json`/`dictionary.json`), and honors `primary_keys` (key-based
+  duplicate removal), `bounds` (physical-limit violation flagging),
+  `missing_codes` and `iqr_k`;
 - emits a **field dictionary** (per column: inferred role, dtype, missing and
   unique counts, and a clearly-labelled unit hint);
 - cleans with an explicit, recorded ledger (imputation rule, dropped duplicate
-  count, outlier bounds — never silent);
+  count, key-duplicate count, outlier bounds, bounds violations — never silent);
 - runs descriptive statistics (with 95% CI, skewness, kurtosis),
   assumption-checked group comparisons with post-hoc tests, a correlation
   matrix, and (when a numeric target exists) a full OLS regression with standard
@@ -96,11 +100,14 @@ The script:
 - writes figures, `cleaned_*.csv`, `/app/output/report.md`, and
   `/app/output/result.json`.
 
-The script **flags but does not drop outliers** by default, **drops exact
-duplicate rows (keeping the first) and records the count**, and **imputes missing
-values (median for numeric, mode for categorical) while recording each
-imputation**. If the case dictates a different cleaning policy, honor the case
-and record the divergence in `result.json`'s `change_log`.
+The script **flags but does not drop outliers** by default (IQR 1.5×, plus
+physical-bound violations when a dictionary gives `bounds`), **drops exact
+duplicate rows (keeping the first) and records the count**, **drops rows with a
+duplicate primary key (keeping the first) when a dictionary names `primary_keys`
+and records the count**, and **imputes missing values (median for numeric, mode
+for categorical) while recording each imputation**. If the case dictates a
+different cleaning policy, honor the case and record the divergence in
+`result.json`'s `change_log`.
 
 ## 3. Verify the output against the task (do not trust blindly)
 
@@ -137,12 +144,15 @@ to replace each `null` with a value computed from the analysis.
   from the analysis (never invented);
 - `status` (`success` | `partial` | `failed`) and `status_note`;
 - `input` (file paths, SHA-256, row/column counts, dtypes);
-- `cleaning` (per-table ledger: rows in/out, missing, duplicates, outlier bounds, rules);
+- `sources` (every read input file as `{path, sha256, role}`);
+- `cleaning` (per-table ledger: rows in/out, missing, duplicates, outlier bounds,
+  bounds violations, rules);
 - `analysis` (descriptive statistics, group tests with assumptions and method,
   correlations, regression);
 - `visualizations` (figure paths + captions);
 - `provenance` (script, library versions, step log, start/end timestamps);
-- `anomalies`, `uncertainty`, `change_log`.
+- `anomalies`, `uncertainty` (list of strings), `change_log`,
+  `change_records` (platform-style `{field, action, count, rule, reason}`).
 
 Start from the script's `result.json`, which already carries the contract field
 names as `null` placeholders (both under `output_contract.values` and as

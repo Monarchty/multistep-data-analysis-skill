@@ -116,10 +116,14 @@ def changed(what: str, why: str) -> None:
 
 
 def uncertain(where: str, note: str) -> None:
-    _UNCERTAINTY.append({"where": where, "note": note})
+    _UNCERTAINTY.append(f"{where}: {note}")
 
 
 def _json_safe(obj):
+    import math
+    # JSON cannot encode NaN/Inf; the contract requires null for absent values.
+    if isinstance(obj, float) and (math.isnan(obj) or math.isinf(obj)):
+        return None
     if obj is None or isinstance(obj, (bool, int, float, str)):
         return obj
     if isinstance(obj, dict):
@@ -127,14 +131,7 @@ def _json_safe(obj):
     if isinstance(obj, (list, tuple)):
         return [_json_safe(v) for v in obj]
     if np is not None and isinstance(obj, np.generic):
-        return obj.item()
-    if isinstance(obj, float):
-        # JSON cannot encode NaN/Inf; represent them as strings for honesty.
-        import math
-        if math.isnan(obj):
-            return "NaN"
-        if math.isinf(obj):
-            return "Inf" if obj > 0 else "-Inf"
+        return _json_safe(obj.item())
     return str(obj)
 
 
@@ -277,6 +274,79 @@ def _extract_paths(case: dict) -> list[str]:
     return out
 
 
+def _normalize_rules(r: dict) -> dict:
+    """Normalize a rules/dictionary spec to the fields the pipeline uses."""
+    out = {"primary_keys": [], "numeric_columns": [], "bounds": {},
+           "missing_codes": {}, "unit_conversions": {}, "iqr_k": 1.5,
+           "keep_duplicate": "first"}
+    if not isinstance(r, dict):
+        return out
+    pk = r.get("primary_keys") or r.get("primary_key") or []
+    if isinstance(pk, str):
+        pk = [pk]
+    out["primary_keys"] = [str(x) for x in pk if x]
+    nc = r.get("numeric_columns") or []
+    if isinstance(nc, str):
+        nc = [nc]
+    out["numeric_columns"] = [str(x) for x in nc if x]
+    b = r.get("bounds") or r.get("ranges") or {}
+    if isinstance(b, dict):
+        out["bounds"] = {str(k): v for k, v in b.items()}
+    mc = r.get("missing_codes") or {}
+    if isinstance(mc, dict):
+        out["missing_codes"] = {str(k): v for k, v in mc.items()}
+    uc = r.get("unit_conversions") or {}
+    if isinstance(uc, dict):
+        out["unit_conversions"] = {str(k): v for k, v in uc.items()}
+    try:
+        out["iqr_k"] = float(r.get("iqr_k", 1.5))
+    except Exception:
+        out["iqr_k"] = 1.5
+    out["keep_duplicate"] = str(r.get("keep_duplicate", "first") or "first")
+    return out
+
+
+def load_rules(case: dict, input_dir: str) -> dict:
+    """Best-effort extraction of a data dictionary / cleaning rules spec."""
+    if not isinstance(case, dict):
+        return {}
+    for key in ("rules", "cleaning_rules", "rules_config", "data_dictionary", "dictionary",
+                "unit_rules", "qc_rules", "config", "rules_file", "dictionary_file"):
+        v = case.get(key)
+        if v is None:
+            continue
+        if isinstance(v, dict):
+            rules = _normalize_rules(v)
+            step("load_rules", source=key, inline=True)
+            return rules
+        if isinstance(v, str):
+            path = v if os.path.isabs(v) else os.path.join(input_dir, v)
+            if os.path.isfile(path):
+                txt = read_text_robust(path)
+                if txt:
+                    try:
+                        import json as _json
+                        rules = _normalize_rules(_json.loads(txt))
+                        step("load_rules", source=key, path=path)
+                        return rules
+                    except Exception:
+                        pass
+            # rules.json file discovered under input dir, independent of case key
+    for cand in ("rules.json", "dictionary.json", "data_dictionary.json", "rules.yaml", "rules.yml"):
+        path = os.path.join(input_dir, cand)
+        if os.path.isfile(path):
+            txt = read_text_robust(path)
+            if txt:
+                try:
+                    import json as _json
+                    rules = _normalize_rules(_json.loads(txt))
+                    step("load_rules", source=cand, path=path)
+                    return rules
+                except Exception:
+                    pass
+    return {}
+
+
 def load_sqlite(path: str) -> list[dict]:
     import sqlite3
     out = []
@@ -351,10 +421,13 @@ def is_id_column(s: pd.Series) -> bool:
 # ---------------------------------------------------------------------------
 # Cleaning (non-destructive: records every change, never silently drops)
 # ---------------------------------------------------------------------------
-def clean_table(df: pd.DataFrame, name: str) -> tuple[pd.DataFrame, dict, list[dict]]:
+def clean_table(df: pd.DataFrame, name: str, cleaning_rules: dict | None = None) -> tuple[pd.DataFrame, dict, list[dict]]:
+    cleaning_rules = cleaning_rules or {}
     rows_in, cols_in = int(len(df)), int(len(df.columns))
     ledger: list[dict] = []
     rules: list[str] = []
+    bounds = cleaning_rules.get("bounds") or {}
+    primary_keys = [k for k in (cleaning_rules.get("primary_keys") or []) if k in df.columns]
 
     missing = {c: int(df[c].isna().sum()) for c in df.columns}
     total_missing = sum(missing.values())
@@ -387,6 +460,23 @@ def clean_table(df: pd.DataFrame, name: str) -> tuple[pd.DataFrame, dict, list[d
     else:
         rules.append("duplicates=none")
 
+    # Key-based duplicate detection when the dictionary names a primary key.
+    key_dup_count = 0
+    if primary_keys:
+        key_vals = df[primary_keys[0]].astype(str).str.strip().str.lower()
+        for k in primary_keys[1:]:
+            key_vals = key_vals + "|" + df[k].astype(str).str.strip().str.lower()
+        dup_keys = key_vals.duplicated()
+        key_dup_count = int(dup_keys.sum())
+        if key_dup_count:
+            df = df.loc[~dup_keys].copy()
+            ledger.append({"action": "drop_key_duplicates", "count": key_dup_count,
+                           "key": primary_keys, "keep": cleaning_rules.get("keep_duplicate", "first")})
+            rules.append(f"duplicates=drop_key(keys={primary_keys}, removed {key_dup_count})")
+            changed(f"{name}:key_duplicates", f"removed {key_dup_count} rows with duplicate key {primary_keys}")
+    else:
+        rules.append("duplicates_key=none(no primary key in dictionary)")
+
     for c in list(df.columns):
         if not pd.api.types.is_numeric_dtype(df[c]):
             try:
@@ -413,6 +503,32 @@ def clean_table(df: pd.DataFrame, name: str) -> tuple[pd.DataFrame, dict, list[d
                            "bounds": [float(lo), float(hi)]})
     rules.append(f"outliers=flag_iqr(1.5) count={outliers}")
 
+    # Physical/domain bounds from the dictionary (flagged, never silently dropped).
+    bounds_violations: dict[str, int] = {}
+    for c, b in bounds.items():
+        if c not in df.columns or not pd.api.types.is_numeric_dtype(df[c]):
+            continue
+        lo = hi = None
+        if isinstance(b, (list, tuple)):
+            lo = b[0] if len(b) > 0 else None
+            hi = b[1] if len(b) > 1 else None
+        elif isinstance(b, dict):
+            lo = b.get("min")
+            hi = b.get("max")
+        n_bad = 0
+        if lo is not None:
+            n_bad += int((df[c] < float(lo)).sum())
+        if hi is not None:
+            n_bad += int((df[c] > float(hi)).sum())
+        if n_bad:
+            bounds_violations[c] = n_bad
+            ledger.append({"column": c, "action": "flag_bounds_violation", "count": n_bad,
+                           "bounds": [lo, hi]})
+    if bounds_violations:
+        rules.append(f"bounds_violations=flag count={bounds_violations}")
+    else:
+        rules.append("bounds_violations=none")
+
     rows_out, cols_out = int(len(df)), int(len(df.columns))
     summary = {
         "table": name,
@@ -420,7 +536,9 @@ def clean_table(df: pd.DataFrame, name: str) -> tuple[pd.DataFrame, dict, list[d
         "columns_in": cols_in, "columns_out": cols_out,
         "missing": missing,
         "duplicates_removed": n_dup,
+        "key_duplicates_removed": key_dup_count,
         "outliers_flagged": outliers,
+        "bounds_violations": bounds_violations,
         "rules": rules,
         "ledger": ledger,
     }
@@ -780,6 +898,49 @@ def plot_correlation_heatmap(df: pd.DataFrame, cols: list[str], out: str) -> str
 _STARTED_AT = _now()
 
 
+def _build_sources(inputs: dict) -> list[dict]:
+    """Collect every input file with its hash and role (platform convention)."""
+    sources = []
+    for t in inputs.get("tables", []):
+        if t.get("sha256"):
+            role = "raw"
+            if t.get("db"):
+                role = "database_table"
+            sources.append({"path": t.get("path"), "sha256": t["sha256"], "role": role})
+    for d in inputs.get("databases", []):
+        if d.get("sha256"):
+            sources.append({"path": d.get("path"), "sha256": d["sha256"], "role": "database"})
+    return sources
+
+
+_RULE_MAP = {
+    "drop_exact_duplicates": "R-DUP-3",
+    "flag_outliers_iqr": "R-OUT-2",
+    "impute_numeric_median": "R-MISS-1",
+    "impute_categorical_mode": "R-MISS-1",
+    "coerce_to_numeric": "R-FMT-2",
+}
+
+
+def _build_change_records(cleaning: list[dict]) -> list[dict]:
+    """Map the cleaning ledger to platform-style change records."""
+    recs = []
+    for cs in cleaning:
+        for entry in cs.get("ledger", []):
+            action = entry.get("action", "")
+            field = entry.get("column")
+            recs.append({
+                "field": field,
+                "action": action,
+                "count": entry.get("count"),
+                "rule": _RULE_MAP.get(action, action),
+                "reason": entry.get("reason") or f"{action} (field={field or 'rows'}, table={cs.get('table')})",
+                "bounds": entry.get("bounds"),
+                "table": cs.get("table"),
+            })
+    return recs
+
+
 def assemble_result(case_id: str, inputs: dict, tables_analysis: list[dict],
                     cleaning: list[dict], figures: list[dict],
                     report_path: str, status: str, status_note: str) -> dict:
@@ -788,6 +949,7 @@ def assemble_result(case_id: str, inputs: dict, tables_analysis: list[dict],
         "status": status,
         "status_note": status_note,
         "input": inputs,
+        "sources": _build_sources(inputs),
         "cleaning": {"per_table": cleaning},
         "analysis": {"per_table": tables_analysis},
         "visualizations": figures,
@@ -807,6 +969,7 @@ def assemble_result(case_id: str, inputs: dict, tables_analysis: list[dict],
         "anomalies": _ANOMALIES,
         "uncertainty": _UNCERTAINTY,
         "change_log": _CHANGE_LOG,
+        "change_records": _build_change_records(cleaning),
     }
 
 
@@ -992,7 +1155,7 @@ def build_report(result: dict) -> str:
     if result.get("uncertainty"):
         lines.append("## Uncertainty")
         for u in result["uncertainty"]:
-            lines.append(f"- {u.get('where')}: {u.get('note')}")
+            lines.append(f"- {u}")
         lines.append("")
     return "\n".join(lines)
 
@@ -1100,6 +1263,7 @@ def main() -> int:
     tables, dbs = discover_inputs(input_dir, case, skip_paths)
     inputs = {"tables": [], "databases": []}
     hints = case.get("analysis_hints", {}) if isinstance(case, dict) else {}
+    loaded_rules = load_rules(case, input_dir)
 
     all_cleaning, all_analysis, all_figures = [], [], []
 
@@ -1116,7 +1280,7 @@ def main() -> int:
         inputs["tables"].append({"path": p, "name": name, "sha256": sha256_file(p),
                                  "rows": int(len(df)), "columns": list(df.columns),
                                  "dtypes": {c: str(t) for c, t in df.dtypes.items()}})
-        cleaned, clean_summary, _ = clean_table(df, name)
+        cleaned, clean_summary, _ = clean_table(df, name, loaded_rules)
         cleaned_path = os.path.join(work_dir, f"cleaned_{_safe_fname(name)}.csv")
         cleaned.to_csv(cleaned_path, index=False)
         step("clean", table=name, rows_in=clean_summary["rows_in"], rows_out=clean_summary["rows_out"])
@@ -1134,7 +1298,7 @@ def main() -> int:
             inputs["tables"].append({"path": p, "db": name, "table": td["name"], "name": tname,
                                      "schema": td["schema"], "rows": int(len(df)),
                                      "columns": list(df.columns)})
-            cleaned, clean_summary, _ = clean_table(df, tname)
+            cleaned, clean_summary, _ = clean_table(df, tname, loaded_rules)
             cleaned.to_csv(os.path.join(work_dir, f"cleaned_{_safe_fname(tname)}.csv"), index=False)
             analysis, figures = analyze_dataframe(cleaned, tname, work_dir, hints, args.group, args.target)
             all_cleaning.append(clean_summary)
