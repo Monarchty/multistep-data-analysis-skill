@@ -1209,6 +1209,66 @@ def extract_output_contract(case: dict) -> tuple[list[str], dict | None]:
     return [], None
 
 
+def fill_contract_values(names: list[str], result: dict) -> dict:
+    """Map output_contract field names to already-computed artifacts.
+
+    The mapping is conservative keyword matching over the lower-cased field
+    name. Unmatched names map to None (the agent fills them). Every value is a
+    real computed artifact from the pipeline, never invented.
+    """
+    analysis_list = result.get("analysis", {}).get("per_table", [])
+    cleaning_list = result.get("cleaning", {}).get("per_table", [])
+    figures = result.get("visualizations", [])
+    report_path = result.get("report", "")
+
+    cleaned_paths = [cs.get("cleaned_path") for cs in cleaning_list if cs.get("cleaned_path")]
+    figure_paths = [f.get("path") for f in figures if f.get("path")]
+    rules: list[str] = []
+    for cs in cleaning_list:
+        rules.extend(cs.get("rules", []))
+    stats = {a.get("table", "?"): a.get("descriptive") for a in analysis_list if a.get("descriptive")}
+    group_tests = {a.get("table", "?"): a["group_analysis"] for a in analysis_list if a.get("group_analysis")}
+    regressions = {a.get("table", "?"): a["regression"] for a in analysis_list if a.get("regression")}
+    correlations = {a.get("table", "?"): a["correlation"] for a in analysis_list if a.get("correlation")}
+    missing = {cs.get("table", "?"): cs.get("missing") for cs in cleaning_list if cs.get("missing") is not None}
+    duplicates = {cs.get("table", "?"): {"exact_removed": cs.get("duplicates_removed"),
+                                          "key_removed": cs.get("key_duplicates_removed")}
+                  for cs in cleaning_list}
+
+    def _one(v):
+        return v[0] if len(v) == 1 else (v if v else None)
+
+    out: dict = {}
+    for name in names:
+        n = name.lower() if isinstance(name, str) else ""
+        if n in ("case_id", "caseid", "id"):
+            val = result.get("case_id")
+        elif any(k in n for k in ("regression", "coefficient", "coef", "model", "predict", "fit")):
+            val = regressions or None
+        elif any(k in n for k in ("correlation", "corr")):
+            val = correlations or None
+        elif any(k in n for k in ("group", "test", "compare", "anova", "kruskal", "posthoc", "post_hoc")):
+            val = group_tests or None
+        elif any(k in n for k in ("statistic", "stat", "summary", "describe", "descript")):
+            val = stats or None
+        elif any(k in n for k in ("rule", "workorder", "work_order")):
+            val = rules or None
+        elif any(k in n for k in ("missing", "na_count", "na_ratio")):
+            val = missing or None
+        elif any(k in n for k in ("duplicate", "dup")):
+            val = duplicates or None
+        elif any(k in n for k in ("figure", "plot", "chart", "image", "visual", "png")):
+            val = _one(figure_paths)
+        elif any(k in n for k in ("report", "quality")):
+            val = report_path or None
+        elif any(k in n for k in ("clean", "table", "data", "csv", "dataset")):
+            val = _one(cleaned_paths)
+        else:
+            val = None
+        out[name] = val
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -1283,6 +1343,7 @@ def main() -> int:
         cleaned, clean_summary, _ = clean_table(df, name, loaded_rules)
         cleaned_path = os.path.join(work_dir, f"cleaned_{_safe_fname(name)}.csv")
         cleaned.to_csv(cleaned_path, index=False)
+        clean_summary["cleaned_path"] = cleaned_path
         step("clean", table=name, rows_in=clean_summary["rows_in"], rows_out=clean_summary["rows_out"])
         analysis, figures = analyze_dataframe(cleaned, name, work_dir, hints, args.group, args.target)
         all_cleaning.append(clean_summary)
@@ -1299,7 +1360,9 @@ def main() -> int:
                                      "schema": td["schema"], "rows": int(len(df)),
                                      "columns": list(df.columns)})
             cleaned, clean_summary, _ = clean_table(df, tname, loaded_rules)
-            cleaned.to_csv(os.path.join(work_dir, f"cleaned_{_safe_fname(tname)}.csv"), index=False)
+            cpath = os.path.join(work_dir, f"cleaned_{_safe_fname(tname)}.csv")
+            cleaned.to_csv(cpath, index=False)
+            clean_summary["cleaned_path"] = cpath
             analysis, figures = analyze_dataframe(cleaned, tname, work_dir, hints, args.group, args.target)
             all_cleaning.append(clean_summary)
             all_analysis.append(analysis)
@@ -1316,21 +1379,25 @@ def main() -> int:
 
     result = assemble_result(case_id, inputs, all_analysis, all_cleaning,
                              all_figures, "", status, note)
-    contract_fields, contract_spec = extract_output_contract(case)
-    if contract_fields:
-        result["output_contract"] = {
-            "fields": contract_fields,
-            "source": contract_spec or {},
-            "values": {f: None for f in contract_fields},
-            "note": "Field names auto-extracted from case.json; fill each value from the analysis above, do not invent.",
-        }
-        for f in contract_fields:
-            result.setdefault(f, None)
     report_text = build_report(result)
     report_path = os.path.join(output_dir, "report.md")
     with open(report_path, "w", encoding="utf-8") as f:
         f.write(report_text)
     result["report"] = report_path
+
+    contract_fields, contract_spec = extract_output_contract(case)
+    if contract_fields:
+        filled = fill_contract_values(contract_fields, result)
+        result["output_contract"] = {
+            "fields": contract_fields,
+            "source": contract_spec or {},
+            "values": filled,
+            "auto_filled": [f for f, v in filled.items() if v is not None],
+            "unfilled": [f for f, v in filled.items() if v is None],
+            "note": "Values auto-computed from the pipeline where a field name could be matched; verify against the analysis and complete any unfilled (null) field yourself.",
+        }
+        for f, v in filled.items():
+            result.setdefault(f, v)
 
     out_json = os.path.join(output_dir, "result.json")
     safe_json_dump(result, out_json)

@@ -134,8 +134,12 @@ The script already reads `case.json`, extracts the `output_contract` field names
 (under keys such as `output_contract`, `output`, `result_schema`,
 `expected_output`, `fields`, or `contract`, including a JSON-schema
 `properties`/`required` form), and writes them into `result.json` under
-`output_contract.values` **and** as top-level keys with value `null`. Your job is
-to replace each `null` with a value computed from the analysis.
+`output_contract.values` **and** as top-level keys. It auto-fills every name it
+can match to a computed artifact (cleaned-table path, report path, rules,
+descriptive statistics, group tests, correlation, regression, missing/duplicate
+summaries, figure paths) and leaves `null` for the rest. Your job is to verify
+the auto-filled values against the analysis and replace each remaining `null`
+with a value computed from the analysis.
 
 `result.json` MUST contain, at minimum:
 
@@ -155,11 +159,12 @@ to replace each `null` with a value computed from the analysis.
   `change_records` (platform-style `{field, action, count, rule, reason}`).
 
 Start from the script's `result.json`, which already carries the contract field
-names as `null` placeholders (both under `output_contract.values` and as
-top-level keys). Fill each placeholder with the computed value. If you cannot
-compute a required field honestly, do **not** fill it with a guess: set
-`status: "partial"`, leave the value as `null`, and add an entry to
-`uncertainty` explaining exactly what is missing and why.
+names (both under `output_contract.values` and as top-level keys) with values
+auto-filled where matched and `null` elsewhere. Verify the filled values and fill
+each remaining placeholder with the computed value. If you cannot compute a
+required field honestly, do **not** fill it with a guess: set `status:
+"partial"`, leave the value as `null`, and add an entry to `uncertainty`
+explaining exactly what is missing and why.
 
 ## 5. Honesty, uncertainty, and change records
 
