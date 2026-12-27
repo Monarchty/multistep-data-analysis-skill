@@ -1,0 +1,1195 @@
+#!/usr/bin/env python3
+"""Multistep scientific data analysis pipeline.
+
+A deterministic, provenance-tracking pipeline for tabular scientific data and
+SQLite databases. It implements the five stages of the skill:
+
+    1. import & field alignment
+    2. cleaning (missing / duplicates / outliers) with a change ledger
+    3. statistical analysis with assumption checks
+    4. visualization with chart-type selection
+    5. report + result.json generation (numbers traceable to computation)
+
+The script is defensive: it never crashes on an empty table, a missing column,
+a bad encoding, or a broken database. It records what it did, what it changed,
+and what it could not explain, and it writes a partial result when a stage
+fails.
+
+Usage:
+    python analyze.py --case /input/case.json --task /input/task.md \
+                      --input /input --work /app/work --output /app/output \
+                      [--group COLUMN] [--target COLUMN]
+
+Only Python 3.9+ with numpy / pandas / scipy / matplotlib is required.
+scikit-learn is optional and only used when available.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+import traceback
+from datetime import datetime, timezone
+
+_INVALID_FNAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def _safe_fname(s: str) -> str:
+    """Replace characters that are invalid in Windows/Unix filenames."""
+    return _INVALID_FNAME.sub("_", s)
+
+# ---------------------------------------------------------------------------
+# Optional-import guards: degrade gracefully instead of crashing.
+# ---------------------------------------------------------------------------
+try:
+    import numpy as np
+except Exception as _e:  # pragma: no cover
+    np = None
+    _NP_ERR = repr(_e)
+else:
+    _NP_ERR = None
+
+try:
+    import pandas as pd
+except Exception as _e:  # pragma: no cover
+    pd = None
+    _PD_ERR = repr(_e)
+else:
+    _PD_ERR = None
+
+try:
+    import scipy
+    from scipy import stats as _sp_stats
+except Exception as _e:  # pragma: no cover
+    scipy = None
+    _sp_stats = None
+    _SP_ERR = repr(_e)
+else:
+    _SP_ERR = None
+
+try:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+except Exception as _e:  # pragma: no cover
+    plt = None
+    _MPL_ERR = repr(_e)
+else:
+    _MPL_ERR = None
+
+try:
+    import sklearn  # noqa: F401
+except Exception:
+    SKLEARN_AVAILABLE = False
+else:
+    SKLEARN_AVAILABLE = True
+
+# ---------------------------------------------------------------------------
+# Provenance log
+# ---------------------------------------------------------------------------
+_STEPS: list[dict] = []
+_ANOMALIES: list[dict] = []
+_CHANGE_LOG: list[dict] = []
+_UNCERTAINTY: list[dict] = []
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def step(name: str, **kw) -> None:
+    rec = {"step": name, "at": _now()}
+    rec.update(_json_safe(kw))
+    _STEPS.append(rec)
+
+
+def anomaly(level: str, where: str, detail: str) -> None:
+    _ANOMALIES.append({"level": level, "where": where, "detail": detail, "at": _now()})
+
+
+def changed(what: str, why: str) -> None:
+    _CHANGE_LOG.append({"when": _now(), "what": what, "why": why})
+
+
+def uncertain(where: str, note: str) -> None:
+    _UNCERTAINTY.append({"where": where, "note": note})
+
+
+def _json_safe(obj):
+    if obj is None or isinstance(obj, (bool, int, float, str)):
+        return obj
+    if isinstance(obj, dict):
+        return {str(k): _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    if np is not None and isinstance(obj, np.generic):
+        return obj.item()
+    if isinstance(obj, float):
+        # JSON cannot encode NaN/Inf; represent them as strings for honesty.
+        import math
+        if math.isnan(obj):
+            return "NaN"
+        if math.isinf(obj):
+            return "Inf" if obj > 0 else "-Inf"
+    return str(obj)
+
+
+# ---------------------------------------------------------------------------
+# Small utilities
+# ---------------------------------------------------------------------------
+def sha256_file(path: str) -> str | None:
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except Exception as e:
+        anomaly("error", path, f"hash failed: {e}")
+        return None
+
+
+def read_text_robust(path: str) -> str | None:
+    """Read a text file, tolerating BOM and common encodings."""
+    for enc in ("utf-8-sig", "utf-8", "gb18030", "latin-1"):
+        try:
+            with open(path, "r", encoding=enc) as f:
+                return f.read()
+        except Exception:
+            continue
+    return None
+
+
+def safe_json_dump(obj, path: str) -> str:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=2, default=str)
+    return path
+
+
+def pkg_version(mod) -> str:
+    if mod is None:
+        return None
+    return getattr(mod, "__version__", "unknown")
+
+
+# ---------------------------------------------------------------------------
+# Data loading
+# ---------------------------------------------------------------------------
+ENCODINGS = ("utf-8-sig", "utf-8", "gb18030", "latin-1")
+META_NAMES = {"case.json", "task.md", "task.txt", "result.json", "report.md",
+              "provenance.json", "output_contract.json", "resources.yaml"}
+
+
+def read_delimited(path: str) -> pd.DataFrame:
+    last_err = None
+    for enc in ENCODINGS:
+        try:
+            with open(path, "rb") as f:
+                head = f.read(4096)
+            sample = head.decode(enc, errors="replace")
+            sep = _guess_sep(sample)
+            df = pd.read_csv(path, sep=sep, encoding=enc, engine="python")
+            step("load_csv", path=os.path.basename(path), encoding=enc, separator=repr(sep), rows=int(len(df)))
+            return df
+        except Exception as e:
+            last_err = e
+    raise ValueError(f"could not read delimited file {path}: {last_err}")
+
+
+def _guess_sep(sample: str) -> str:
+    candidates = [",", "\t", ";", "|"]
+    lines = [ln for ln in sample.splitlines() if ln.strip()]
+    if not lines:
+        return ","
+    best, best_score = ",", -1
+    for c in candidates:
+        cnt = sum(ln.count(c) for ln in lines[:5])
+        if cnt > best_score:
+            best, best_score = c, cnt
+    return best
+
+
+def read_table(path: str) -> pd.DataFrame:
+    ext = os.path.splitext(path)[1].lower()
+    if ext in (".csv", ".tsv", ".txt", ".data", ".dat"):
+        return read_delimited(path)
+    if ext in (".xlsx", ".xls"):
+        return pd.read_excel(path)
+    if ext in (".json",):
+        df = pd.read_json(path)
+        step("load_json", path=os.path.basename(path), rows=int(len(df)))
+        return df
+    raise ValueError(f"unsupported table extension {ext!r} for {path}")
+
+
+def discover_inputs(input_dir: str, case: dict, skip_paths: set[str] | None = None) -> tuple[list[str], list[str]]:
+    """Return (table_paths, db_paths); skips metadata files and --case/--task paths."""
+    skip = set(skip_paths or [])
+    tables, dbs = [], []
+    for root, _dirs, files in os.walk(input_dir):
+        for fn in sorted(files):
+            p = os.path.abspath(os.path.join(root, fn))
+            if p in skip:
+                continue
+            if fn.lower() in META_NAMES:
+                continue
+            ext = os.path.splitext(fn)[1].lower()
+            if ext in (".csv", ".tsv", ".txt", ".data", ".dat", ".xlsx", ".xls", ".json"):
+                tables.append(p)
+            elif ext in (".db", ".sqlite", ".sqlite3", ".db3"):
+                dbs.append(p)
+    for p in _extract_paths(case):
+        ap = os.path.abspath(p) if os.path.isabs(p) else os.path.abspath(os.path.join(input_dir, p))
+        if os.path.isfile(ap):
+            ext = os.path.splitext(ap)[1].lower()
+            (dbs if ext in (".db", ".sqlite", ".sqlite3", ".db3") else tables).append(ap)
+    tables = list(dict.fromkeys(tables))
+    dbs = list(dict.fromkeys(dbs))
+    return tables, dbs
+
+
+def _extract_paths(case: dict) -> list[str]:
+    out = []
+    if not isinstance(case, dict):
+        return out
+    for key in ("data", "dataset", "datasets", "input", "inputs", "files", "table", "tables",
+                "database", "sqlite", "sqlite_db", "path", "paths", "file"):
+        v = case.get(key)
+        if isinstance(v, str):
+            out.append(v)
+        elif isinstance(v, list):
+            for item in v:
+                if isinstance(item, str):
+                    out.append(item)
+                elif isinstance(item, dict):
+                    for k2 in ("path", "url", "file"):
+                        if isinstance(item.get(k2), str):
+                            out.append(item[k2])
+        elif isinstance(v, dict):
+            for k2 in ("path", "url", "file"):
+                if isinstance(v.get(k2), str):
+                    out.append(v[k2])
+    return out
+
+
+def load_sqlite(path: str) -> list[dict]:
+    import sqlite3
+    out = []
+    try:
+        con = sqlite3.connect(path)
+        cur = con.cursor()
+        cur.execute("SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+        tables = cur.fetchall()
+        for name, ddl in tables:
+            try:
+                df = pd.read_sql_query(f'SELECT * FROM "{name}"', con)
+                cur.execute(f'PRAGMA table_info("{name}")')
+                cols = cur.fetchall()
+                schema = [{"name": c[1], "type": c[2], "notnull": bool(c[3]), "pk": bool(c[5])} for c in cols]
+                step("load_sqlite_table", db=os.path.basename(path), table=name, rows=int(len(df)),
+                     columns=[c["name"] for c in schema])
+                out.append({"name": name, "df": df, "schema": schema, "ddl": ddl})
+            except Exception as e:
+                anomaly("error", f"{path}:{name}", f"sqlite table load failed: {e}")
+        con.close()
+    except Exception as e:
+        anomaly("error", path, f"sqlite connect failed: {e}")
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Column classification
+# ---------------------------------------------------------------------------
+# An integer column is treated as a discrete label (factor/class code) only
+# when it plausibly encodes a SMALL set of non-negative class codes. A
+# quantitative integer variable such as "age in days" (1..365) stays numeric
+# even though it has few distinct values.
+LABEL_MAX_CARDINALITY = 12
+LABEL_MAX_CODE = 12
+
+
+def classify_columns(df: pd.DataFrame) -> tuple[list[str], list[str], list[str]]:
+    """Return (numeric, categorical, discrete_label) column names.
+
+    - numeric: continuous numeric columns (float, or integer with many values
+      or a value range beyond a small class-code range)
+    - categorical: low-cardinality string/object columns
+    - discrete_label: small non-negative integer class codes (e.g. 0/1/2, 1/2/3)
+    """
+    numeric, categorical, discrete = [], [], []
+    n = len(df)
+    for c in df.columns:
+        if pd.api.types.is_numeric_dtype(df[c]):
+            nuniq = int(df[c].nunique(dropna=True))
+            is_int = pd.api.types.is_integer_dtype(df[c])
+            mn = float(df[c].min()) if nuniq else None
+            mx = float(df[c].max()) if nuniq else None
+            if (is_int and 2 <= nuniq <= LABEL_MAX_CARDINALITY
+                    and mn is not None and mx is not None
+                    and mn >= 0 and mx <= LABEL_MAX_CODE):
+                discrete.append(c)
+            else:
+                numeric.append(c)
+        else:
+            nuniq = int(df[c].nunique(dropna=True))
+            if 1 <= nuniq <= 60 and nuniq < max(2, int(n * 0.9)):
+                categorical.append(c)
+    return numeric, categorical, discrete
+
+
+def is_id_column(s: pd.Series) -> bool:
+    if s.isna().all():
+        return False
+    return s.nunique(dropna=True) >= max(2, int(len(s) * 0.98))
+
+
+# ---------------------------------------------------------------------------
+# Cleaning (non-destructive: records every change, never silently drops)
+# ---------------------------------------------------------------------------
+def clean_table(df: pd.DataFrame, name: str) -> tuple[pd.DataFrame, dict, list[dict]]:
+    rows_in, cols_in = int(len(df)), int(len(df.columns))
+    ledger: list[dict] = []
+    rules: list[str] = []
+
+    missing = {c: int(df[c].isna().sum()) for c in df.columns}
+    total_missing = sum(missing.values())
+    if total_missing:
+        anomaly("warning", f"{name}:missing", f"{total_missing} missing cells: {missing}")
+        rules.append("missing_values=impute(median numeric, mode categorical); recorded per column")
+        for c in df.columns:
+            if missing[c] == 0:
+                continue
+            if pd.api.types.is_numeric_dtype(df[c]):
+                med = df[c].median()
+                df[c] = df[c].fillna(med)
+                ledger.append({"column": c, "action": "impute_numeric_median", "count": missing[c], "value": _json_safe(med)})
+            else:
+                mode = df[c].mode()
+                val = mode.iloc[0] if len(mode) else None
+                df[c] = df[c].fillna(val)
+                ledger.append({"column": c, "action": "impute_categorical_mode", "count": missing[c], "value": _json_safe(val)})
+    else:
+        rules.append("missing_values=none")
+    changed(f"{name}:missing", f"{total_missing} cells handled; rule={rules[-1]}")
+
+    dup_mask = df.duplicated()
+    n_dup = int(dup_mask.sum())
+    if n_dup:
+        df = df.loc[~dup_mask].copy()
+        ledger.append({"action": "drop_exact_duplicates", "count": n_dup, "keep": "first"})
+        rules.append(f"duplicates=drop_exact(keep first, removed {n_dup})")
+        changed(f"{name}:duplicates", f"removed {n_dup} exact-duplicate rows, kept first")
+    else:
+        rules.append("duplicates=none")
+
+    for c in list(df.columns):
+        if not pd.api.types.is_numeric_dtype(df[c]):
+            try:
+                conv = pd.to_numeric(df[c], errors="coerce")
+                if conv.notna().sum() >= 0.95 * len(df):
+                    bad = int(conv.isna().sum() - df[c].isna().sum())
+                    df[c] = conv
+                    ledger.append({"column": c, "action": "coerce_to_numeric", "unparseable": max(0, bad)})
+                    rules.append(f"type: {c} -> numeric")
+            except Exception:
+                pass
+
+    outliers: dict[str, int] = {}
+    for c in classify_columns(df)[0]:
+        q1, q3 = df[c].quantile(0.25), df[c].quantile(0.75)
+        iqr = q3 - q1
+        if iqr <= 0:
+            continue
+        lo, hi = q1 - 1.5 * iqr, q3 + 1.5 * iqr
+        n_out = int(((df[c] < lo) | (df[c] > hi)).sum())
+        outliers[c] = n_out
+        if n_out:
+            ledger.append({"column": c, "action": "flag_outliers_iqr", "count": n_out,
+                           "bounds": [float(lo), float(hi)]})
+    rules.append(f"outliers=flag_iqr(1.5) count={outliers}")
+
+    rows_out, cols_out = int(len(df)), int(len(df.columns))
+    summary = {
+        "table": name,
+        "rows_in": rows_in, "rows_out": rows_out,
+        "columns_in": cols_in, "columns_out": cols_out,
+        "missing": missing,
+        "duplicates_removed": n_dup,
+        "outliers_flagged": outliers,
+        "rules": rules,
+        "ledger": ledger,
+    }
+    return df, summary, ledger
+
+
+# ---------------------------------------------------------------------------
+# Statistics
+# ---------------------------------------------------------------------------
+def _pearson(a, b):
+    if _sp_stats is None or len(a) < 3:
+        return None, None
+    try:
+        r = _sp_stats.pearsonr(a, b)
+        if hasattr(r, "statistic"):
+            return float(r.statistic), float(r.pvalue)
+        return float(r[0]), float(r[1])
+    except Exception:
+        return None, None
+
+
+def _spearman(a, b):
+    if _sp_stats is None or len(a) < 3:
+        return None, None
+    try:
+        r = _sp_stats.spearmanr(a, b)
+        if hasattr(r, "statistic"):
+            return float(r.statistic), float(r.pvalue)
+        return float(r[0]), float(r[1])
+    except Exception:
+        return None, None
+
+
+def _mean_ci95(s: pd.Series) -> tuple[float | None, float | None]:
+    """95% confidence interval for the mean (t-based)."""
+    x = s.dropna().astype(float).to_numpy()
+    n = len(x)
+    if n < 2:
+        return (float(x[0]), float(x[0])) if n == 1 else (None, None)
+    m = float(x.mean())
+    se = float(x.std(ddof=1)) / np.sqrt(n)
+    try:
+        t = float(_sp_stats.t.ppf(0.975, n - 1))
+        return m - t * se, m + t * se
+    except Exception:
+        return m, m
+
+
+def describe_numeric(df: pd.DataFrame, cols: list[str]) -> dict:
+    out = {}
+    for c in cols:
+        s = df[c]
+        n = int(s.notna().sum())
+        lo, hi = _mean_ci95(s)
+        out[c] = {
+            "n": n,
+            "missing": int(s.isna().sum()),
+            "mean": float(s.mean()) if n else None,
+            "std": float(s.std(ddof=1)) if n > 1 else None,
+            "min": _json_safe(s.min()) if n else None,
+            "q1": float(s.quantile(0.25)) if n else None,
+            "median": float(s.median()) if n else None,
+            "q3": float(s.quantile(0.75)) if n else None,
+            "max": _json_safe(s.max()) if n else None,
+            "ci95_low": lo,
+            "ci95_high": hi,
+            "skewness": float(_sp_stats.skew(s.dropna())) if n > 2 and _sp_stats is not None else None,
+            "kurtosis": float(_sp_stats.kurtosis(s.dropna())) if n > 3 and _sp_stats is not None else None,
+        }
+    return out
+
+
+def describe_categorical(df: pd.DataFrame, cols: list[str]) -> dict:
+    out = {}
+    for c in cols:
+        vc = df[c].value_counts(dropna=True)
+        out[c] = {
+            "n": int(df[c].notna().sum()),
+            "missing": int(df[c].isna().sum()),
+            "unique": int(vc.size),
+            "counts": {_json_safe(k): int(v) for k, v in vc.items()},
+        }
+    return out
+
+
+def _normality_test(s: pd.Series) -> dict:
+    x = s.dropna().astype(float).to_numpy()
+    if len(x) < 3:
+        return {"n": int(len(x)), "test": None, "note": "shapiro skipped (n<3)"}
+    if len(x) > 5000:
+        return {"n": int(len(x)), "test": None, "note": "shapiro skipped (n>5000)"}
+    if float(np.std(x)) == 0.0:
+        return {"n": int(len(x)), "test": None, "note": "constant (zero variance)"}
+    try:
+        w, p = _sp_stats.shapiro(x)
+        return {"n": int(len(x)), "test": "shapiro", "W": float(w), "p": float(p),
+                "normal(alpha=0.05)": bool(p >= 0.05)}
+    except Exception as e:
+        return {"n": int(len(x)), "test": None, "note": f"shapiro failed: {e}"}
+
+
+def _posthoc(method: str, groups: list, samples: list) -> list[dict]:
+    """Pairwise post-hoc comparisons with multiplicity control.
+
+    - ANOVA -> Tukey HSD when scipy provides it, else Welch t + Bonferroni.
+    - Kruskal-Wallis -> pairwise Mann-Whitney U + Bonferroni (a conservative,
+      well-defined non-parametric post-hoc; Dunn's test needs statsmodels).
+    """
+    out = []
+    k = len(groups)
+    if k < 3:
+        return out
+    pairs = [(i, j) for i in range(k) for j in range(i + 1, k)]
+    if method == "one_way_anova":
+        try:
+            res = _sp_stats.tukey_hsd(*samples)
+            pvals = res.pvalue
+            for i, j in pairs:
+                out.append({
+                    "pair": f"{_json_safe(groups[i])}~{_json_safe(groups[j])}",
+                    "method": "tukey_hsd",
+                    "mean_diff": float(res.statistic[i, j]),
+                    "p": float(pvals[i, j]),
+                    "significant(alpha=0.05)": bool(pvals[i, j] < 0.05),
+                })
+            return out
+        except Exception:
+            pass
+    m = len(pairs)
+    for i, j in pairs:
+        a, b = samples[i], samples[j]
+        pair = f"{_json_safe(groups[i])}~{_json_safe(groups[j])}"
+        try:
+            if method == "one_way_anova":
+                t, p = _sp_stats.ttest_ind(a, b, equal_var=False)
+                pc = min(1.0, float(p) * m)
+                out.append({"pair": pair, "method": "welch_t_bonferroni", "p_raw": float(p),
+                            "p_corrected": pc, "significant(alpha=0.05)": bool(pc < 0.05)})
+            else:
+                u, p = _sp_stats.mannwhitneyu(a, b, alternative="two-sided")
+                pc = min(1.0, float(p) * m)
+                out.append({"pair": pair, "method": "mann_whitney_u_bonferroni", "p_raw": float(p),
+                            "p_corrected": pc, "significant(alpha=0.05)": bool(pc < 0.05)})
+        except Exception:
+            out.append({"pair": pair, "method": None, "note": "post-hoc test failed"})
+    return out
+
+
+def group_analysis(df: pd.DataFrame, group_col: str, num_cols: list[str]) -> list[dict]:
+    results = []
+    groups = sorted([g for g in df[group_col].dropna().unique()])
+    if len(groups) < 2 or len(groups) > 30:
+        return results
+    for c in num_cols:
+        per_group = {}
+        normality = {}
+        for g in groups:
+            s = df.loc[df[group_col] == g, c].dropna()
+            lo, hi = _mean_ci95(s)
+            per_group[_json_safe(g)] = {
+                "n": int(len(s)), "mean": float(s.mean()) if len(s) else None,
+                "std": float(s.std(ddof=1)) if len(s) > 1 else None,
+                "ci95_low": lo, "ci95_high": hi,
+            }
+            normality[_json_safe(g)] = _normality_test(s)
+        all_normal = all((v.get("normal(alpha=0.05)") is not False) for v in normality.values())
+        homoscedastic = None
+        try:
+            samples = [df.loc[df[group_col] == g, c].dropna().astype(float).to_numpy() for g in groups]
+            if all(len(s) >= 2 for s in samples) and len(samples) >= 2:
+                _, lev_p = _sp_stats.levene(*samples, center="median")
+                homoscedastic = bool(lev_p >= 0.05)
+        except Exception:
+            pass
+        test_result: dict = {"column": c, "groups": len(groups), "assumptions": {
+            "normality": normality, "homoscedasticity(levene_median_p>=0.05)": homoscedastic}}
+        if len(groups) == 2:
+            a = df.loc[df[group_col] == groups[0], c].dropna().astype(float).to_numpy()
+            b = df.loc[df[group_col] == groups[1], c].dropna().astype(float).to_numpy()
+            if all_normal:
+                try:
+                    t, p = _sp_stats.ttest_ind(a, b, equal_var=False)
+                    test_result.update({"method": "welch_t_test", "statistic": float(t), "p": float(p),
+                                        "significant(alpha=0.05)": bool(p < 0.05)})
+                except Exception as e:
+                    test_result.update({"method": None, "note": f"ttest failed: {e}"})
+            else:
+                try:
+                    u, p = _sp_stats.mannwhitneyu(a, b, alternative="two-sided")
+                    test_result.update({"method": "mann_whitney_u", "statistic": float(u), "p": float(p),
+                                        "significant(alpha=0.05)": bool(p < 0.05)})
+                except Exception as e:
+                    test_result.update({"method": None, "note": f"mannwhitneyu failed: {e}"})
+        else:
+            if all_normal and (homoscedastic is not False):
+                try:
+                    f, p = _sp_stats.f_oneway(*samples)
+                    test_result.update({"method": "one_way_anova", "statistic": float(f), "p": float(p),
+                                        "significant(alpha=0.05)": bool(p < 0.05)})
+                    try:
+                        grand = np.concatenate(samples)
+                        ss_between = sum(len(s) * (s.mean() - grand.mean()) ** 2 for s in samples)
+                        ss_total = sum((grand - grand.mean()) ** 2)
+                        test_result["eta_squared"] = float(ss_between / ss_total) if ss_total > 0 else None
+                    except Exception:
+                        pass
+                except Exception as e:
+                    test_result.update({"method": None, "note": f"anova failed: {e}"})
+            else:
+                try:
+                    h, p = _sp_stats.kruskal(*samples)
+                    test_result.update({"method": "kruskal_wallis", "statistic": float(h), "p": float(p),
+                                        "significant(alpha=0.05)": bool(p < 0.05)})
+                except Exception as e:
+                    test_result.update({"method": None, "note": f"kruskal failed: {e}"})
+        if test_result.get("significant(alpha=0.05)") and len(groups) >= 3:
+            samples_p = [df.loc[df[group_col] == g, c].dropna().astype(float).to_numpy() for g in groups]
+            if all(len(s) >= 2 for s in samples_p):
+                test_result["post_hoc"] = _posthoc(test_result.get("method", ""), groups, samples_p)
+        test_result["group_summary"] = per_group
+        results.append(test_result)
+    return results
+
+
+def correlation_matrix(df: pd.DataFrame, num_cols: list[str]) -> dict:
+    if len(num_cols) < 2:
+        return {"pearson": {}, "spearman": {}, "note": "fewer than 2 numeric columns"}
+    pear, spear = {}, {}
+    for i, a in enumerate(num_cols):
+        for b in num_cols[i + 1:]:
+            pa = df[a].dropna().astype(float).to_numpy()
+            pb = df[b].dropna().astype(float).to_numpy()
+            rho_p, p_p = _pearson(pa, pb)
+            rho_s, p_s = _spearman(pa, pb)
+            pear[f"{a}~{b}"] = {"pearson_r": rho_p, "p": p_p}
+            spear[f"{a}~{b}"] = {"spearman_rho": rho_s, "p": p_s}
+    return {"pearson": pear, "spearman": spear}
+
+
+def linear_regression(df: pd.DataFrame, features: list[str], target: str, explicit: bool) -> dict:
+    X = df[features].dropna()
+    y = df.loc[X.index, target].dropna()
+    X = X.loc[y.index]
+    y = y.astype(float).to_numpy()
+    if len(features) < 1 or len(y) < len(features) + 1:
+        return {"note": "insufficient data for regression"}
+    A = np.column_stack([np.ones(len(y))] + [X[f].astype(float).to_numpy() for f in features])
+    try:
+        coef, *_ = np.linalg.lstsq(A, y, rcond=None)
+        yhat = A @ coef
+        resid = y - yhat
+        ss_res = float(np.sum(resid ** 2))
+        ss_tot = float(np.sum((y - y.mean()) ** 2))
+        r2 = 1 - ss_res / ss_tot if ss_tot > 0 else None
+        rmse = float(np.sqrt(np.mean(resid ** 2)))
+        mae = float(np.mean(np.abs(resid)))
+        # Full OLS inference: standard errors, t statistics, p-values.
+        names = ["intercept"] + list(features)
+        se = tstat = pval = None
+        try:
+            dof = len(y) - len(features) - 1
+            if dof > 0:
+                mse = ss_res / dof
+                cov = mse * np.linalg.inv(A.T @ A)
+                se_arr = np.sqrt(np.diag(cov))
+                t_arr = coef / se_arr
+                p_arr = 2 * (1 - _sp_stats.t.cdf(np.abs(t_arr), dof))
+                se = {nm: float(v) for nm, v in zip(names, se_arr)}
+                tstat = {nm: float(v) for nm, v in zip(names, t_arr)}
+                pval = {nm: float(v) for nm, v in zip(names, p_arr)}
+        except Exception:
+            pass
+        return {
+            "features": features, "target": target, "n": int(len(y)),
+            "intercept": float(coef[0]),
+            "coefficients": {f: float(c) for f, c in zip(features, coef[1:])},
+            "standard_errors": se,
+            "t_statistics": tstat,
+            "p_values": pval,
+            "r_squared": r2, "rmse": rmse, "mae": mae,
+            "target_source": "explicit" if explicit else "auto (last numeric column)",
+            "note": "ordinary least squares (lstsq); coefficients unstandardized; multicollinearity not corrected",
+        }
+    except Exception as e:
+        return {"note": f"regression failed: {e}"}
+
+
+# ---------------------------------------------------------------------------
+# Visualization
+# ---------------------------------------------------------------------------
+def plot_distribution(s: pd.Series, out: str) -> str | None:
+    if plt is None or s.dropna().empty:
+        return None
+    try:
+        fig, ax = plt.subplots(figsize=(6.5, 4))
+        ax.hist(s.dropna().astype(float), bins=30, alpha=0.8, color="#4C72B0", edgecolor="white")
+        ax.set_xlabel(s.name)
+        ax.set_ylabel("count")
+        ax.set_title(f"Distribution of {s.name}")
+        fig.tight_layout()
+        fig.savefig(out, dpi=150)
+        plt.close(fig)
+        return out
+    except Exception as e:
+        anomaly("warning", s.name, f"distribution plot failed: {e}")
+        return None
+
+
+def plot_box_by_group(df: pd.DataFrame, value: str, group: str, out: str) -> str | None:
+    if plt is None:
+        return None
+    groups = [g for g in sorted(df[group].dropna().unique())]
+    data = [df.loc[df[group] == g, value].dropna().astype(float).to_numpy() for g in groups]
+    if all(len(d) == 0 for d in data):
+        return None
+    try:
+        fig, ax = plt.subplots(figsize=(7, 4.5))
+        ax.boxplot(data, showmeans=True)
+        ax.set_xticklabels([str(g) for g in groups])
+        ax.set_xlabel(group)
+        ax.set_ylabel(value)
+        ax.set_title(f"{value} by {group}")
+        fig.tight_layout()
+        fig.savefig(out, dpi=150)
+        plt.close(fig)
+        return out
+    except Exception as e:
+        anomaly("warning", f"{value}~{group}", f"box plot failed: {e}")
+        return None
+
+
+def plot_correlation_heatmap(df: pd.DataFrame, cols: list[str], out: str) -> str | None:
+    if plt is None or len(cols) < 2:
+        return None
+    try:
+        corr = df[cols].corr(method="pearson")
+        fig, ax = plt.subplots(figsize=(8, 6.5))
+        im = ax.imshow(corr.to_numpy(), cmap="RdBu_r", vmin=-1, vmax=1)
+        ax.set_xticks(range(len(cols)))
+        ax.set_yticks(range(len(cols)))
+        ax.set_xticklabels(cols, rotation=45, ha="right", fontsize=8)
+        ax.set_yticklabels(cols, fontsize=8)
+        fig.colorbar(im, ax=ax, shrink=0.8)
+        ax.set_title("Pearson correlation matrix")
+        fig.tight_layout()
+        fig.savefig(out, dpi=150)
+        plt.close(fig)
+        return out
+    except Exception as e:
+        anomaly("warning", "correlation", f"heatmap failed: {e}")
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Result assembly
+# ---------------------------------------------------------------------------
+_STARTED_AT = _now()
+
+
+def assemble_result(case_id: str, inputs: dict, tables_analysis: list[dict],
+                    cleaning: list[dict], figures: list[dict],
+                    report_path: str, status: str, status_note: str) -> dict:
+    return {
+        "case_id": case_id,
+        "status": status,
+        "status_note": status_note,
+        "input": inputs,
+        "cleaning": {"per_table": cleaning},
+        "analysis": {"per_table": tables_analysis},
+        "visualizations": figures,
+        "report": report_path,
+        "provenance": {
+            "script": os.path.basename(os.path.abspath(__file__)),
+            "python": sys.version.split()[0],
+            "numpy": pkg_version(np) if np is not None else _NP_ERR,
+            "pandas": pkg_version(pd) if pd is not None else _PD_ERR,
+            "scipy": pkg_version(scipy) if scipy is not None else _SP_ERR,
+            "matplotlib": pkg_version(matplotlib) if matplotlib is not None else _MPL_ERR,
+            "sklearn_available": SKLEARN_AVAILABLE,
+            "started_at": _STARTED_AT,
+            "finished_at": _now(),
+            "steps": _STEPS,
+        },
+        "anomalies": _ANOMALIES,
+        "uncertainty": _UNCERTAINTY,
+        "change_log": _CHANGE_LOG,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Per-table driver
+# ---------------------------------------------------------------------------
+def analyze_dataframe(df: pd.DataFrame, name: str, work_dir: str,
+                      case_hints: dict, forced_group: str | None,
+                      forced_target: str | None) -> tuple[dict, list[dict]]:
+    numeric, categorical, discrete = classify_columns(df)
+    id_cols = [c for c in df.columns if is_id_column(df[c])]
+
+    num_stat = [c for c in numeric if c not in id_cols]
+
+    # Group column: forced > case hint > string categorical > discrete label.
+    group_col = None
+    if forced_group and forced_group in df.columns:
+        group_col = forced_group
+    elif case_hints.get("group_column") in df.columns:
+        group_col = case_hints["group_column"]
+    elif case_hints.get("group") in df.columns:
+        group_col = case_hints["group"]
+    else:
+        for c in categorical:
+            if c not in id_cols and 2 <= df[c].nunique(dropna=True) <= 20:
+                group_col = c
+                break
+        if group_col is None:
+            for c in discrete:
+                if c not in id_cols and 2 <= df[c].nunique(dropna=True) <= 20:
+                    group_col = c
+                    break
+
+    # Regression target: forced > hint > last numeric column (non-discrete, non-id).
+    target_col = None
+    explicit_target = False
+    if forced_target and forced_target in df.columns and pd.api.types.is_numeric_dtype(df[forced_target]):
+        target_col = forced_target
+        explicit_target = True
+    elif case_hints.get("target_column") in df.columns and pd.api.types.is_numeric_dtype(df[case_hints["target_column"]]):
+        target_col = case_hints["target_column"]
+        explicit_target = True
+    elif case_hints.get("target") in df.columns and pd.api.types.is_numeric_dtype(df[case_hints["target"]]):
+        target_col = case_hints["target"]
+        explicit_target = True
+    else:
+        cand = [c for c in num_stat if c != group_col]
+        if cand:
+            target_col = cand[-1]
+
+    desc_num = describe_numeric(df, num_stat)
+    desc_cat = describe_categorical(df, [c for c in categorical + discrete if c not in id_cols])
+    group_tests = group_analysis(df, group_col, [c for c in num_stat if c != group_col]) if group_col else []
+    corr = correlation_matrix(df, num_stat)
+    features = [c for c in num_stat if c != target_col]
+    reg = linear_regression(df, features, target_col, explicit_target) if target_col and len(features) >= 1 else {}
+
+    figures: list[dict] = []
+    safe_name = _safe_fname(name)
+    if target_col:
+        p = plot_distribution(df[target_col], os.path.join(work_dir, f"fig_{safe_name}_dist_{_safe_fname(target_col)}.png"))
+        if p:
+            figures.append({"path": p, "kind": "histogram", "caption": f"Distribution of {target_col} in {name}"})
+    if group_col and num_stat:
+        v = target_col if target_col else num_stat[0]
+        p = plot_box_by_group(df, v, group_col, os.path.join(work_dir, f"fig_{safe_name}_box_{_safe_fname(v)}_by_{_safe_fname(group_col)}.png"))
+        if p:
+            figures.append({"path": p, "kind": "boxplot", "caption": f"{v} by {group_col} in {name}"})
+    if len(num_stat) >= 2:
+        p = plot_correlation_heatmap(df, num_stat[:12],
+                                     os.path.join(work_dir, f"fig_{safe_name}_corr.png"))
+        if p:
+            figures.append({"path": p, "kind": "heatmap", "caption": f"Pearson correlation in {name}"})
+
+    # Field dictionary: inferred role + provenance for every column. Unit hints
+    # come from a small built-in table (same content as references/case-fields.md)
+    # and are matched by substring; they are aids, not facts about the file.
+    unit_hints = {
+        "cement": "kg/m^3", "slag": "kg/m^3", "fly ash": "kg/m^3", "water": "kg/m^3",
+        "superplasticizer": "kg/m^3", "coarse aggregate": "kg/m^3", "fine aggregate": "kg/m^3",
+        "age": "days", "strength": "MPa", "compressive": "MPa",
+        "sepal length": "cm", "sepal width": "cm", "petal length": "cm", "petal width": "cm",
+        "alcohol": "%", "malic": "g/l", "ash": "g/l", "magnesium": "mg/l", "proline": "mg/l",
+    }
+    field_dict = {}
+    for c in df.columns:
+        if c in id_cols:
+            role = "id"
+        elif c in discrete:
+            role = "discrete_label"
+        elif c in categorical:
+            role = "categorical"
+        else:
+            role = "numeric"
+        unit = None
+        lc = c.lower()
+        for token, u in unit_hints.items():
+            if token in lc:
+                unit = u
+                break
+        field_dict[c] = {
+            "role": role,
+            "dtype": str(df[c].dtype),
+            "missing": int(df[c].isna().sum()),
+            "unique": int(df[c].nunique(dropna=True)),
+            "unit_hint": unit,
+            "unit_hint_source": "heuristic (references/case-fields.md)" if unit else None,
+        }
+
+    analysis = {
+        "table": name,
+        "columns": list(df.columns),
+        "numeric_columns": num_stat,
+        "categorical_columns": [c for c in categorical if c not in id_cols],
+        "discrete_label_columns": [c for c in discrete if c not in id_cols],
+        "id_columns": id_cols,
+        "group_column": group_col,
+        "target_column": target_col,
+        "field_dictionary": field_dict,
+        "descriptive_numeric": desc_num,
+        "descriptive_categorical": desc_cat,
+        "group_tests": group_tests,
+        "correlations": corr,
+        "regression": reg,
+    }
+    return analysis, figures
+
+
+# ---------------------------------------------------------------------------
+# Report generation
+# ---------------------------------------------------------------------------
+def build_report(result: dict) -> str:
+    lines = ["# Data analysis report", ""]
+    lines.append(f"- case_id: {result.get('case_id')}")
+    lines.append(f"- status: {result.get('status')} — {result.get('status_note')}")
+    lines.append("")
+    for t in result.get("analysis", {}).get("per_table", []):
+        lines.append(f"## Table: {t.get('table')}")
+        lines.append(f"- columns: {', '.join(t.get('columns', []))}")
+        lines.append(f"- group column: {t.get('group_column')}")
+        lines.append(f"- target column: {t.get('target_column')}")
+        lines.append("")
+        dn = t.get("descriptive_numeric") or {}
+        if dn:
+            lines.append("### Descriptive statistics (numeric)")
+            lines.append("| column | n | mean | std | min | median | max |")
+            lines.append("|---|---|---|---|---|---|---|")
+            for c, s in dn.items():
+                lines.append(f"| {c} | {s.get('n')} | {_fmt(s.get('mean'))} | {_fmt(s.get('std'))} | "
+                             f"{_fmt(s.get('min'))} | {_fmt(s.get('median'))} | {_fmt(s.get('max'))} |")
+            lines.append("")
+        dc = t.get("descriptive_categorical") or {}
+        if dc:
+            lines.append("### Categorical / label counts")
+            for c, s in dc.items():
+                lines.append(f"- {c}: {s.get('counts')}")
+            lines.append("")
+        for gt in t.get("group_tests", []):
+            lines.append(f"### Group test: {gt.get('column')}")
+            lines.append(f"- method: {gt.get('method')}; statistic={_fmt(gt.get('statistic'))}; p={_fmt(gt.get('p'))}")
+            lines.append(f"- significant (alpha=0.05): {gt.get('significant(alpha=0.05)')}")
+            ph = gt.get("post_hoc")
+            if ph:
+                sig = [p for p in ph if p.get("significant(alpha=0.05)")]
+                lines.append(f"- post-hoc: {len(sig)}/{len(ph)} pairwise comparisons significant at alpha=0.05")
+                for p in sig[:12]:
+                    lines.append(f"  - {p.get('pair')}: {p.get('method')} p={_fmt(p.get('p_corrected', p.get('p')))}")
+            lines.append("")
+        reg = t.get("regression")
+        if reg and "r_squared" in reg:
+            lines.append("### Linear regression (OLS)")
+            lines.append(f"- target: {reg.get('target')} ({reg.get('target_source')}); R^2={_fmt(reg.get('r_squared'))}; "
+                         f"RMSE={_fmt(reg.get('rmse'))}; MAE={_fmt(reg.get('mae'))}")
+            lines.append(f"- coefficients: {reg.get('coefficients')}")
+            if reg.get("p_values"):
+                lines.append(f"- coefficient p-values: { {k: _fmt(v) for k, v in reg['p_values'].items()} }")
+            lines.append("")
+    if result.get("anomalies"):
+        lines.append("## Anomalies")
+        for a in result["anomalies"]:
+            lines.append(f"- [{a.get('level')}] {a.get('where')}: {a.get('detail')}")
+        lines.append("")
+    if result.get("uncertainty"):
+        lines.append("## Uncertainty")
+        for u in result["uncertainty"]:
+            lines.append(f"- {u.get('where')}: {u.get('note')}")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def _fmt(x):
+    if x is None:
+        return "NA"
+    if isinstance(x, float):
+        return f"{x:.6g}"
+    return str(x)
+
+
+# ---------------------------------------------------------------------------
+# Output contract extraction
+# ---------------------------------------------------------------------------
+CONTRACT_KEYS = ("output_contract", "output_contract_fields", "result_schema",
+                 "expected_output", "expected_outputs", "required_fields",
+                 "output_fields", "output", "outputs", "fields", "contract")
+
+
+def extract_output_contract(case: dict) -> tuple[list[str], dict | None]:
+    """Extract required output field names from a case spec.
+
+    Accepts a list of names, a mapping of name -> spec, or a JSON-schema-like
+    mapping with a `properties` / `required` key. Returns (names, source_info).
+    """
+    if not isinstance(case, dict):
+        return [], None
+    for k in CONTRACT_KEYS:
+        v = case.get(k)
+        if v is None:
+            continue
+        if isinstance(v, list):
+            names = [str(x) for x in v if isinstance(x, str)]
+            if names:
+                return names, {"source": k}
+        if isinstance(v, dict):
+            props = v.get("properties")
+            if isinstance(props, dict):
+                names = [str(x) for x in props.keys()]
+                if names:
+                    return names, {"source": k, "schema": True}
+            req = v.get("required")
+            if isinstance(req, list):
+                names = [str(x) for x in req if isinstance(x, str)]
+                if names:
+                    return names, {"source": f"{k}.required"}
+            names = [str(x) for x in v.keys()]
+            if names and names != ["type"]:
+                return names, {"source": k}
+    return [], None
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--case", default="/input/case.json")
+    ap.add_argument("--task", default="/input/task.md")
+    ap.add_argument("--input", default="/input")
+    ap.add_argument("--work", default="/app/work")
+    ap.add_argument("--output", default="/app/output")
+    ap.add_argument("--group", default=None, help="force the group/factor column")
+    ap.add_argument("--target", default=None, help="force the numeric regression target column")
+    args = ap.parse_args()
+
+    os.makedirs(args.work, exist_ok=True)
+    os.makedirs(args.output, exist_ok=True)
+
+    case: dict = {}
+    case_id = "unknown"
+    raw_case = read_text_robust(args.case) if os.path.isfile(args.case) else None
+    if raw_case:
+        try:
+            case = json.loads(raw_case)
+        except Exception as e:
+            anomaly("error", args.case, f"case.json unreadable: {e}")
+        if isinstance(case, dict):
+            case_id = case.get("case_id") or case.get("id") or case.get("caseId") or "unknown"
+
+    input_dir = args.input if os.path.isdir(args.input) else os.path.dirname(args.case)
+    work_dir, output_dir = args.work, args.output
+    step("begin", case_id=case_id, input_dir=input_dir)
+
+    missing_sw = []
+    if np is None:
+        missing_sw.append("numpy")
+    if pd is None:
+        missing_sw.append("pandas")
+    if _sp_stats is None:
+        missing_sw.append("scipy")
+    if plt is None:
+        missing_sw.append("matplotlib")
+    if missing_sw:
+        status = "failed"
+        note = f"missing software: {', '.join(missing_sw)}"
+        anomaly("error", "environment", note)
+        result = assemble_result(case_id, {"error": note}, [], [], [], "", status, note)
+        safe_json_dump(result, os.path.join(output_dir, "result.json"))
+        print(json.dumps({"status": status, "note": note}, ensure_ascii=False))
+        return 2
+
+    skip_paths = {os.path.abspath(p) for p in (args.case, args.task) if os.path.isfile(p)}
+    tables, dbs = discover_inputs(input_dir, case, skip_paths)
+    inputs = {"tables": [], "databases": []}
+    hints = case.get("analysis_hints", {}) if isinstance(case, dict) else {}
+
+    all_cleaning, all_analysis, all_figures = [], [], []
+
+    for p in tables:
+        name = os.path.basename(p)
+        try:
+            df = read_table(p)
+        except Exception as e:
+            anomaly("error", p, f"load failed: {e}")
+            inputs["tables"].append({"path": p, "error": str(e)})
+            continue
+        if len(df) == 0:
+            anomaly("warning", p, "empty table (0 rows)")
+        inputs["tables"].append({"path": p, "name": name, "sha256": sha256_file(p),
+                                 "rows": int(len(df)), "columns": list(df.columns),
+                                 "dtypes": {c: str(t) for c, t in df.dtypes.items()}})
+        cleaned, clean_summary, _ = clean_table(df, name)
+        cleaned_path = os.path.join(work_dir, f"cleaned_{_safe_fname(name)}.csv")
+        cleaned.to_csv(cleaned_path, index=False)
+        step("clean", table=name, rows_in=clean_summary["rows_in"], rows_out=clean_summary["rows_out"])
+        analysis, figures = analyze_dataframe(cleaned, name, work_dir, hints, args.group, args.target)
+        all_cleaning.append(clean_summary)
+        all_analysis.append(analysis)
+        all_figures.extend(figures)
+
+    for p in dbs:
+        name = os.path.basename(p)
+        inputs["databases"].append({"path": p, "sha256": sha256_file(p)})
+        for td in load_sqlite(p):
+            df = td["df"]
+            tname = f"{name}__{td['name']}"
+            inputs["tables"].append({"path": p, "db": name, "table": td["name"], "name": tname,
+                                     "schema": td["schema"], "rows": int(len(df)),
+                                     "columns": list(df.columns)})
+            cleaned, clean_summary, _ = clean_table(df, tname)
+            cleaned.to_csv(os.path.join(work_dir, f"cleaned_{_safe_fname(tname)}.csv"), index=False)
+            analysis, figures = analyze_dataframe(cleaned, tname, work_dir, hints, args.group, args.target)
+            all_cleaning.append(clean_summary)
+            all_analysis.append(analysis)
+            all_figures.extend(figures)
+
+    status = "success" if all_analysis else "partial"
+    note = ""
+    if not (tables or dbs):
+        status = "partial"
+        note = "no data tables or databases found under input"
+        anomaly("warning", "input", note)
+    if _ANOMALIES and not note:
+        note = f"{len(_ANOMALIES)} anomaly(ies) recorded; see result.anomalies"
+
+    result = assemble_result(case_id, inputs, all_analysis, all_cleaning,
+                             all_figures, "", status, note)
+    contract_fields, contract_spec = extract_output_contract(case)
+    if contract_fields:
+        result["output_contract"] = {
+            "fields": contract_fields,
+            "source": contract_spec or {},
+            "values": {f: None for f in contract_fields},
+            "note": "Field names auto-extracted from case.json; fill each value from the analysis above, do not invent.",
+        }
+        for f in contract_fields:
+            result.setdefault(f, None)
+    report_text = build_report(result)
+    report_path = os.path.join(output_dir, "report.md")
+    with open(report_path, "w", encoding="utf-8") as f:
+        f.write(report_text)
+    result["report"] = report_path
+
+    out_json = os.path.join(output_dir, "result.json")
+    safe_json_dump(result, out_json)
+    step("end", status=status, result_json=out_json, report=report_path)
+
+    print(json.dumps({"status": status, "case_id": case_id, "result_json": out_json,
+                      "report": report_path, "tables": len(all_analysis),
+                      "anomalies": len(_ANOMALIES),
+                      "output_contract_fields": contract_fields}, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as e:
+        # Last-resort: never leave the harness with no result.json.
+        print(json.dumps({"status": "failed", "note": f"uncaught: {e}"}, ensure_ascii=False))
+        try:
+            safe_json_dump({"status": "failed", "case_id": "unknown",
+                            "note": f"uncaught exception: {e}", "traceback": traceback.format_exc()},
+                           os.path.join(os.environ.get("OUTPUT_DIR", "/app/output"), "result.json")
+                           if os.environ.get("OUTPUT_DIR") else "/app/output/result.json")
+        except Exception:
+            pass
+        sys.exit(1)
