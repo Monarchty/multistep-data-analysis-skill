@@ -1,0 +1,131 @@
+[
+ {
+  "dataset": "concrete",
+  "baseline": {
+   "exit": 0,
+   "seconds": 1.53,
+   "checks_passed": "2/9 (N/A: ['assumption_checked_stats', 'method_justified', 'post_hoc_present', 'regression_inference'])",
+   "checks": {
+    "cleaned_table_written": false,
+    "change_ledger_recorded": false,
+    "outlier_bounds_recorded": false,
+    "assumption_checked_stats": false,
+    "method_justified": false,
+    "post_hoc_present": false,
+    "regression_inference": false,
+    "figures_present": true,
+    "report_written": false,
+    "uncertainty_surfaced": false,
+    "provenance_log": false,
+    "input_hashes": false,
+    "strict_json": true
+   }
+  },
+  "skill": {
+   "exit": 0,
+   "seconds": 3.31,
+   "checks_passed": "10/10 (N/A: ['assumption_checked_stats', 'method_justified', 'post_hoc_present'])",
+   "checks": {
+    "cleaned_table_written": true,
+    "change_ledger_recorded": true,
+    "outlier_bounds_recorded": true,
+    "assumption_checked_stats": false,
+    "method_justified": false,
+    "post_hoc_present": false,
+    "regression_inference": true,
+    "figures_present": true,
+    "report_written": true,
+    "uncertainty_surfaced": true,
+    "provenance_log": true,
+    "input_hashes": true,
+    "strict_json": true
+   }
+  }
+ },
+ {
+  "dataset": "iris",
+  "baseline": {
+   "exit": 0,
+   "seconds": 1.53,
+   "checks_passed": "2/9 (N/A: ['assumption_checked_stats', 'method_justified', 'post_hoc_present', 'regression_inference'])",
+   "checks": {
+    "cleaned_table_written": false,
+    "change_ledger_recorded": false,
+    "outlier_bounds_recorded": false,
+    "assumption_checked_stats": false,
+    "method_justified": false,
+    "post_hoc_present": false,
+    "regression_inference": false,
+    "figures_present": true,
+    "report_written": false,
+    "uncertainty_surfaced": false,
+    "provenance_log": false,
+    "input_hashes": false,
+    "strict_json": true
+   }
+  },
+  "skill": {
+   "exit": 0,
+   "seconds": 3.76,
+   "checks_passed": "13/13",
+   "checks": {
+    "cleaned_table_written": true,
+    "change_ledger_recorded": true,
+    "outlier_bounds_recorded": true,
+    "assumption_checked_stats": true,
+    "method_justified": true,
+    "post_hoc_present": true,
+    "regression_inference": true,
+    "figures_present": true,
+    "report_written": true,
+    "uncertainty_surfaced": true,
+    "provenance_log": true,
+    "input_hashes": true,
+    "strict_json": true
+   }
+  }
+ },
+ {
+  "dataset": "wine",
+  "baseline": {
+   "exit": 0,
+   "seconds": 1.53,
+   "checks_passed": "2/9 (N/A: ['assumption_checked_stats', 'method_justified', 'post_hoc_present', 'regression_inference'])",
+   "checks": {
+    "cleaned_table_written": false,
+    "change_ledger_recorded": false,
+    "outlier_bounds_recorded": false,
+    "assumption_checked_stats": false,
+    "method_justified": false,
+    "post_hoc_present": false,
+    "regression_inference": false,
+    "figures_present": true,
+    "report_written": false,
+    "uncertainty_surfaced": false,
+    "provenance_log": false,
+    "input_hashes": false,
+    "strict_json": true
+   }
+  },
+  "skill": {
+   "exit": 0,
+   "seconds": 4.02,
+   "checks_passed": "13/13",
+   "checks": {
+    "cleaned_table_written": true,
+    "change_ledger_recorded": true,
+    "outlier_bounds_recorded": true,
+    "assumption_checked_stats": true,
+    "method_justified": true,
+    "post_hoc_present": true,
+    "regression_inference": true,
+    "figures_present": true,
+    "report_written": true,
+    "uncertainty_surfaced": true,
+    "provenance_log": true,
+    "input_hashes": true,
+    "strict_json": true
+   }
+  }
+ }
+]

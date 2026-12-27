@@ -27,6 +27,7 @@ so the final numbers trace back to the computation and the data rows.
 | `references/methods.md` | statistical method-selection and assumption rules |
 | `references/failures.md` | failure-mode reference |
 | `examples/example.md` | minimal call example (marked as an example) |
+| `evaluation/` | reproducible self-benchmark: baseline agent vs this pipeline, measured quality checks, datasets included |
 | `SUBMISSION.md` | challenge submission description |
 
 ## How to run

@@ -207,3 +207,5 @@ explaining exactly what is missing and why.
 - `references/failures.md` — failure-mode reference (empty table, missing
   column, type mismatch, division by zero, encoding, DB errors).
 - `examples/example.md` — a minimal, clearly-marked example invocation.
+- `evaluation/` — reproducible self-benchmark (baseline agent vs this pipeline,
+  measured checks, results, and the datasets used).
